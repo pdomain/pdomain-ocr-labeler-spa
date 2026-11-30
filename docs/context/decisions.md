@@ -15,7 +15,7 @@ last_verified: 2026-11-13
 - **Owner:** maintainers
 - **Last verified:** 2026-11-13
 - **Read when:** looking for durable migration, lifecycle, or changed-direction rationale.
-- **Search terms:** decisions, tombstones, retirement, changed direction, docgraph,
+- **Search terms:** decisions, tombstones, retirement, changed direction, agentic-docs,
   sidecar durability, char_ranges_map, labeler_sidecars, XDG_CONFIG_HOME,
   XDG_CACHE_HOME, config_root, cache_root.
 
@@ -158,7 +158,7 @@ and
 
 ### Consequences
 
-Docgraph retrieval points readers to present-tense architecture instead of a
+Agentic Docs retrieval points readers to present-tense architecture instead of a
 completed command checklist. Git history preserves the exact plan.
 
 ### Supersedes / Superseded-by
@@ -216,7 +216,7 @@ recovery.
 
 ### Consequences
 
-Current docgraph searches avoid 425 historical issue bodies. Migration review
+Current agentic-docs searches avoid 425 historical issue bodies. Migration review
 can still recover the exact archive before any GitHub deletion.
 
 ### Supersedes / Superseded-by

@@ -28,7 +28,7 @@ milestone-by-milestone implementation (M0…M9). Architecture: `docs/architectur
 | `AI=1 just openapi-export` | exports `/openapi.json` → regenerates `frontend/src/api/types.ts` |
 | `AI=1 just build` | exports OpenAPI, builds the SPA, then builds sdist and wheel |
 | `just run` | builds SPA if missing or stale, then `pdomain-ocr-labeler-ui` (production-style) |
-| `AI=1 just ci` | locked setup + Python/frontend checks + tests + behavior coverage + build + strict docgraph |
+| `AI=1 just ci` | locked setup + Python/frontend checks + tests + behavior coverage + build + strict agentic-docs |
 | `just docker-build` | builds the production Docker image |
 | `just local-setup` | clone any missing sibling pd-* repos |
 | `just local-dev` | switch to local-dev mode (pdomain-book-tools editable + pdomain-ui linked + marker) |
@@ -211,13 +211,13 @@ change any step below.
 
 <!-- workspace-process:end -->
 
-<!-- >>> repo-setup:repo-facts sha256:26a7d0ab12f9283c98d2ea9203876643555227d638387a97fe5fd8019501f609 -->
+<!-- >>> repo-setup:repo-facts sha256:045047a7c2ed1009929a78fa212ad5f8fcbc7a8e03ee3f7236a4e0e674e6ff48 -->
 ## Repository facts
 
 - This repository builds the `pdomain-ocr-labeler-spa` FastAPI service and its React, Vite, and TypeScript frontend.
 - Backend source lives under `src/pdomain_ocr_labeler_spa/`. Frontend source lives under `frontend/`.
 - Governed documentation lives under `docs/` and `specs/`.
-  [`DOCGRAPH.md`](DOCGRAPH.md) owns its lifecycle and indexing rules.
+  [`AGENTIC-DOCS.md`](AGENTIC-DOCS.md) owns its lifecycle and indexing rules.
 - Codex-specific startup context lives in [`CODEX.md`](CODEX.md).
 - The default branch is `master`.
 <!-- <<< repo-setup:repo-facts -->

@@ -1,4 +1,4 @@
-<!-- docgraph: ignore -->
+<!-- agentic-docs: ignore -->
 
 # Behavior coverage (generated - do not edit)
 
