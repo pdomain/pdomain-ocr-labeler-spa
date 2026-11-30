@@ -142,7 +142,7 @@ This keeps the TypeScript surface in lock-step with the Python models.
 ## CI
 
 ```sh
-just ci   # locked setup, Python/frontend checks, tests, behavior coverage, build, strict agentic-docs
+just ci   # locked setup, Python/frontend checks, tests, behavior coverage, build, strict agent-practice-docs
 ```
 
 This is the local repository gate. Release runs through the [local release script](../runbooks/release.md);

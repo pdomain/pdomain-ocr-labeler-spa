@@ -93,7 +93,7 @@ def build_report(declared: dict[str, Record], cited: set[str]) -> Report:
 
 def render_markdown(report: Report) -> str:
     lines = [
-        "<!-- agentic-docs: ignore -->",
+        "<!-- agent-practice-docs: ignore -->",
         "",
         "# Behavior coverage (generated - do not edit)",
         "",

@@ -120,7 +120,7 @@ then jump to the per-area spec for whatever you're implementing.
 | Format | `ruff format` + `prettier`. |
 | Type-check | TypeScript application and test projects; configured **basedpyright** backend gate. |
 | Pre-commit | Same hooks as pgdp-prep + ESLint. |
-| CI | `just ci` runs local Python/frontend checks, tests, build and strict agentic-docs. Release scripts create GitHub assets; index publication is separate. |
+| CI | `just ci` runs local Python/frontend checks, tests, build and strict agent-practice-docs. Release scripts create GitHub assets; index publication is separate. |
 | Versions | `mise.toml` pinning Node 24 + Python 3.13. |
 
 ---

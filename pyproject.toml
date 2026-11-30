@@ -128,7 +128,7 @@ artifacts = ["src/pdomain_ocr_labeler_spa/static/**/*"]
 # Generated workspace state must never enter a source release.
 exclude = [
     ".docgraph",
-    ".agentic-docs",
+    ".agent-practice-docs",
     ".worktrees",
     ".venv*",
     "venv",

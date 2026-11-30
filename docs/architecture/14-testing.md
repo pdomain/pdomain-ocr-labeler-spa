@@ -9,7 +9,7 @@ last_verified: 2026-11-13
 # 14 — Testing Strategy
 
 The local gate combines backend pytest, frontend type/lint/format/unit checks, behavior coverage, packaging
-and strict agentic-docs. Optional browser exercises remain a separate proof stage.
+and strict agent-practice-docs. Optional browser exercises remain a separate proof stage.
 
 ## Current test seams
 

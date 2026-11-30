@@ -223,7 +223,7 @@ The ordinary backend test selection currently includes those unmarked Docker tes
 ## 7. CI
 
 `just ci` is the local gate. It runs locked setup, a single frozen frontend install, pre-commit, Python and
-frontend checks/tests, behavior coverage, OpenAPI/frontend build, explicit sdist then wheel, and strict agentic-docs.
+frontend checks/tests, behavior coverage, OpenAPI/frontend build, explicit sdist then wheel, and strict agent-practice-docs.
 It does not run the optional Playwright e2e suite. `ci-slow` currently delegates to that same gate.
 
 Release recipes call `scripts/do-release.sh` and `release-common.sh`. The script checks clean branch/remote

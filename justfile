@@ -493,7 +493,7 @@ ci:
     just --quiet pre-commit-check typecheck openapi-export
     export PDOMAIN_OPENAPI_EXPORTED=1
     just --quiet lint-check frontend-typecheck test behavior-coverage frontend-format-check frontend-lint-check frontend-test frontend-knip build
-    agentic-docs check --strict
+    agent-practice-docs check --strict
 
 ci-slow:
     #!/usr/bin/env bash

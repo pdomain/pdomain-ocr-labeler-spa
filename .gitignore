@@ -79,4 +79,4 @@ playwright-report/
 # Superpowers SDD scratch workspace (ledgers, briefs, review packages).
 .superpowers/
 /.docgraph/
-/.agentic-docs/
+/.agent-practice-docs/

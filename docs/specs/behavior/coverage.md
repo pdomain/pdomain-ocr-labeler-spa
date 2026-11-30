@@ -1,4 +1,4 @@
-<!-- agentic-docs: ignore -->
+<!-- agent-practice-docs: ignore -->
 
 # Behavior coverage (generated - do not edit)
 
