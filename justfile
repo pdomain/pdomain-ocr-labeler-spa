@@ -494,6 +494,21 @@ ci:
     export PDOMAIN_OPENAPI_EXPORTED=1
     just --quiet lint-check frontend-typecheck test behavior-coverage frontend-format-check frontend-lint-check frontend-test frontend-knip build
     agent-practice-docs check --strict
+    # agent-practice-sprawl takes variadic arguments, so it must not share a line with other recipes.
+    just --quiet agent-practice-sprawl --strict
+
+# Same full gate as ci.
+check:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -n "${AI:-}" ]]; then exec just --quiet _ai check; fi
+    just --quiet ci
+
+# Compare the repo with the Agent Practice Sprawl baseline. Pass check options, such as --format json.
+agent-practice-sprawl *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec agent-practice-sprawl check --no-update "$@"
 
 ci-slow:
     #!/usr/bin/env bash

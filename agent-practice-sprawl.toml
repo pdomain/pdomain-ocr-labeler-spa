@@ -1,0 +1,166 @@
+[growth]
+mode = "observe"
+dup_min_lines = 8
+source = ["**/*.c", "**/*.cc", "**/*.cjs", "**/*.cpp", "**/*.cts", "**/*.go", "**/*.h", "**/*.hpp", "**/*.java", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.mts", "**/*.py", "**/*.rb", "**/*.rs", "**/*.sh", "**/*.ts", "**/*.tsx"]
+tests = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
+generated = ["docs/**/templates/**"]
+vendor = []
+
+[hygiene]
+require_files = ["AGENTS.md"]
+pytest_timeout = true
+max_unpushed_commits = 30
+
+[[module]]
+name = "tests"
+paths = ["tests/**", "**/tests/**", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*"]
+budget_lines = 61729
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+
+[[module]]
+name = "tests.frontend"
+paths = []
+tests = ["frontend/src/stores/**", "frontend/src/components/drawer/**", "frontend/src/components/glyph/**", "frontend/src/components/shell/**", "frontend/src/App.test.tsx", "frontend/src/api/client.test.ts", "frontend/src/api/source-alignment.test.ts", "frontend/src/api/source-text.test.ts", "frontend/src/api/suite.test.ts", "frontend/src/components/BBoxOverlay.test.tsx", "frontend/src/components/BulkWordActions.test.tsx", "frontend/src/components/BusyOverlay.test.tsx", "frontend/src/components/ConfirmDialog.test.tsx", "frontend/src/components/ExportDialog.test.tsx", "frontend/src/components/ExportDialogUtils.test.ts", "frontend/src/components/FilterToggle.test.tsx", "frontend/src/components/HeaderBar.test.tsx", "frontend/src/components/HotkeyHelpModal.test.tsx", "frontend/src/components/InlineBanners.test.tsx", "frontend/src/components/OCRConfigModal.test.tsx", "frontend/src/components/PageActionsCompact.test.tsx", "frontend/src/components/PageImage.test.tsx", "frontend/src/components/PageImageCanvas.test.tsx", "frontend/src/components/PageKindsDialog.test.tsx", "frontend/src/components/PageLoadStatus.test.tsx", "frontend/src/components/PlaintextEditor.test.tsx", "frontend/src/components/ProjectLoadControls.test.tsx", "frontend/src/components/ProjectNavigationControls.test.tsx", "frontend/src/components/ProjectRouteGate.test.tsx", "frontend/src/components/SourceFolderDialog.test.tsx", "frontend/src/components/Splitter.test.tsx", "frontend/src/components/TextTabs.test.tsx", "frontend/src/components/ToolbarActionGrid.test.tsx", "frontend/src/components/WordCell.test.tsx", "frontend/src/components/WordMatchView.test.tsx", "frontend/src/components/__tests__/ImageTabsHeader.mount.test.tsx", "frontend/src/components/right-panel/BlockDetail.test.tsx", "frontend/src/components/right-panel/ComponentPalette.test.tsx", "frontend/src/components/right-panel/LayoutStructureEditor.test.tsx", "frontend/src/components/right-panel/LineDetail.test.tsx", "frontend/src/components/right-panel/MultiLineDetail.test.tsx", "frontend/src/components/right-panel/MultiWordDetail.test.tsx", "frontend/src/components/right-panel/OcrGtCompareRow.test.tsx", "frontend/src/components/right-panel/ParagraphDetail.test.tsx", "frontend/src/components/right-panel/RegionDetail.test.tsx", "frontend/src/components/right-panel/SourceAlignmentPanel.test.tsx", "frontend/src/components/right-panel/UnicodePicker.test.tsx", "frontend/src/components/right-panel/WordDetail.test.tsx", "frontend/src/components/right-panel/WordFooter.test.tsx", "frontend/src/components/right-panel/WordHeader.test.tsx", "frontend/src/components/right-panel/WordImagePreview.test.tsx", "frontend/src/components/right-panel/sections/BBoxSection.test.tsx", "frontend/src/components/right-panel/sections/CharFixerSection.test.tsx", "frontend/src/components/right-panel/sections/ErasePixelsSection.test.tsx", "frontend/src/components/right-panel/sections/ReboxCanvas.test.tsx", "frontend/src/components/right-panel/sections/ReboxSection.test.tsx", "frontend/src/components/right-panel/sections/StructureSection.test.tsx", "frontend/src/components/right-panel/sections/TypographySection.test.tsx", "frontend/src/lib/bbox-select.test.ts", "frontend/src/lib/box-select-handler.test.ts", "frontend/src/lib/canvas-utils.test.ts", "frontend/src/lib/coords.test.ts", "frontend/src/lib/filter-predicates.test.ts", "frontend/src/lib/hotkey-bridge.test.ts", "frontend/src/lib/hotkeyMap.test.ts", "frontend/src/lib/jobsBus.test.ts", "frontend/src/lib/jobsMapping.test.ts", "frontend/src/lib/labelerExtension.test.ts", "frontend/src/lib/page-cache-order.test.ts", "frontend/src/lib/pageKinds.test.ts", "frontend/src/lib/rafSchedule.test.ts", "frontend/src/lib/region-geometry.test.ts", "frontend/src/lib/region-hit-test.test.ts", "frontend/src/lib/region-membership.test.ts", "frontend/src/lib/relative-time.test.ts", "frontend/src/lib/runtimeValues.test.ts", "frontend/src/lib/selection-expand.test.ts", "frontend/src/lib/selection-walk.test.ts", "frontend/src/lib/toast.test.ts", "frontend/src/lib/toolbarMapping.test.ts", "frontend/src/lib/viewer-display.test.ts", "frontend/src/pages/ProjectPage.test.tsx", "frontend/src/pages/RootPage.test.tsx", "frontend/src/pages/TypographyWorklistPage.test.tsx", "frontend/src/pages/__tests__/ProjectPage.style.test.tsx", "frontend/src/pages/__tests__/ProjectPage.toolbar.test.tsx", "frontend/src/test/konva-mock.test.tsx", "frontend/src/test/msw-setup.test.ts"]
+budget_lines = 31253
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the frontend module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.frontend-src-hooks"
+paths = []
+tests = ["frontend/src/hooks/useAutomationViewer.test.tsx", "frontend/src/hooks/useBboxRefineTracking.test.tsx", "frontend/src/hooks/useBookReviewQueue.test.tsx", "frontend/src/hooks/useCancelJob.test.tsx", "frontend/src/hooks/useGlobalHotkeys.test.tsx", "frontend/src/hooks/useHistoryVersions.test.tsx", "frontend/src/hooks/useHotkey.test.tsx", "frontend/src/hooks/useInstalledSuiteApps.test.tsx", "frontend/src/hooks/useJobCompletionInvalidation.test.tsx", "frontend/src/hooks/useJobProgress.test.tsx", "frontend/src/hooks/useJobsList.test.tsx", "frontend/src/hooks/useLabelVocabulary.test.tsx", "frontend/src/hooks/useLaunchSuiteApp.test.tsx", "frontend/src/hooks/useLayerColors.test.ts", "frontend/src/hooks/useLineMutations.test.tsx", "frontend/src/hooks/useMatchesHotkeys.test.ts", "frontend/src/hooks/useNotificationStream.test.tsx", "frontend/src/hooks/usePage.test.tsx", "frontend/src/hooks/usePageKinds.test.tsx", "frontend/src/hooks/usePageMutations.test.tsx", "frontend/src/hooks/useProject.test.tsx", "frontend/src/hooks/useProposalRuns.test.tsx", "frontend/src/hooks/useRailHotkeys.test.ts", "frontend/src/hooks/useRefineAvailable.test.tsx", "frontend/src/hooks/useRegionMutations.test.tsx", "frontend/src/hooks/useRegionReviewHotkeys.test.tsx", "frontend/src/hooks/useReviewQueue.test.tsx", "frontend/src/hooks/useToolbarButtonStates.test.ts", "frontend/src/hooks/useToolbarDispatch.test.ts", "frontend/src/hooks/useTypographyReview.test.tsx", "frontend/src/hooks/useViewportHotkeys.test.ts", "frontend/src/hooks/useWordMutations.test.tsx"]
+budget_lines = 8554
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the frontend-src-hooks module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.pdomain_ocr_labeler_spa"
+paths = []
+tests = ["tests/unit/test_control_cli.py", "tests/unit/test_settings.py"]
+budget_lines = 871
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the pdomain_ocr_labeler_spa module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.pdomain_ocr_labeler_spa.adapters"
+paths = []
+tests = ["tests/unit/adapters/**", "tests/unit/core/ocr/**"]
+budget_lines = 1786
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the pdomain_ocr_labeler_spa.adapters module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.pdomain_ocr_labeler_spa.api"
+paths = []
+tests = ["tests/unit/api/**", "tests/integration/test_automation_runtime.py", "tests/unit/test_env_js.py", "tests/unit/test_healthz.py"]
+budget_lines = 6553
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the pdomain_ocr_labeler_spa.api module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.pdomain_ocr_labeler_spa.core"
+paths = []
+tests = ["tests/unit/core/automation/**", "tests/unit/core/jobs/**", "tests/unit/core/page_kind/**", "tests/unit/core/persistence/**", "tests/unit/core/regions/**", "tests/unit/core/__init__.py", "tests/unit/core/conftest.py", "tests/unit/core/test_active_project.py", "tests/unit/core/test_app_state.py", "tests/unit/core/test_device_info.py", "tests/unit/core/test_error_handler.py", "tests/unit/core/test_export_cli.py", "tests/unit/core/test_export_handler.py", "tests/unit/core/test_export_manifest.py", "tests/unit/core/test_glyph_sidecar.py", "tests/unit/core/test_hf_probe.py", "tests/unit/core/test_labeler_extension.py", "tests/unit/core/test_layout_region_export.py", "tests/unit/core/test_logging_config.py", "tests/unit/core/test_model_discovery.py", "tests/unit/core/test_model_selection.py", "tests/unit/core/test_models.py", "tests/unit/core/test_models_no_local_pagerecord.py", "tests/unit/core/test_notification_queue.py", "tests/unit/core/test_ocr_config_state.py", "tests/unit/core/test_ocr_models.py", "tests/unit/core/test_page_history.py", "tests/unit/core/test_page_measurement.py", "tests/unit/core/test_page_prune.py", "tests/unit/core/test_page_state.py", "tests/unit/core/test_page_state_page_id.py", "tests/unit/core/test_page_state_word_counts.py", "tests/unit/core/test_page_store.py", "tests/unit/core/test_page_to_line_matches.py", "tests/unit/core/test_page_to_line_matches_errors.py", "tests/unit/core/test_project_enumeration.py", "tests/unit/core/test_project_state.py", "tests/unit/core/test_request_audit_log.py", "tests/unit/core/test_request_id.py", "tests/unit/core/test_review_counts.py", "tests/unit/core/test_rotation_source_import.py", "tests/unit/core/test_save_via_labeler_edited.py", "tests/unit/core/test_selection_apply.py", "tests/unit/core/test_source_alignment.py", "tests/unit/core/test_source_text.py", "tests/unit/core/test_startup_discovery.py", "tests/unit/core/test_typography_review.py", "tests/unit/core/test_typography_review_counts.py", "tests/unit/core/test_word_identity.py", "tests/unit/test_labeler_sidecars.py"]
+budget_lines = 20383
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the pdomain_ocr_labeler_spa.core module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "tests.scripts"
+paths = []
+tests = ["tests/test_behavior_coverage.py", "tests/unit/test_git_master_sources.py"]
+budget_lines = 166
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
+owns = "Tests the scripts module."
+capabilities = []
+consumers = []
+
+[[module]]
+name = "build_hooks"
+paths = ["build_hooks/**"]
+budget_lines = 65
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = []
+consumers = []
+
+[[module]]
+name = "frontend-src-hooks"
+paths = ["frontend/src/hooks/**"]
+budget_lines = 6262
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["ui"]
+consumers = ["frontend"]
+
+[[module]]
+name = "frontend"
+paths = ["frontend/**"]
+budget_lines = 47008
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["ui"]
+consumers = ["frontend-src-hooks"]
+
+[[module]]
+name = "scripts"
+paths = ["scripts/**"]
+budget_lines = 2137
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["browser", "network"]
+consumers = []
+
+[[module]]
+name = "pdomain_ocr_labeler_spa.adapters"
+paths = ["src/pdomain_ocr_labeler_spa/adapters/**"]
+budget_lines = 1743
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["network"]
+consumers = ["pdomain_ocr_labeler_spa", "pdomain_ocr_labeler_spa.api", "pdomain_ocr_labeler_spa.core"]
+
+[[module]]
+name = "pdomain_ocr_labeler_spa.api"
+paths = ["src/pdomain_ocr_labeler_spa/api/**"]
+budget_lines = 16862
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["network"]
+consumers = ["pdomain_ocr_labeler_spa", "pdomain_ocr_labeler_spa.adapters", "pdomain_ocr_labeler_spa.core"]
+
+[[module]]
+name = "pdomain_ocr_labeler_spa.core"
+paths = ["src/pdomain_ocr_labeler_spa/core/**"]
+budget_lines = 23258
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = []
+consumers = ["pdomain_ocr_labeler_spa", "pdomain_ocr_labeler_spa.adapters", "pdomain_ocr_labeler_spa.api"]
+
+[[module]]
+name = "pdomain_ocr_labeler_spa"
+paths = ["src/pdomain_ocr_labeler_spa/**", "src/**"]
+budget_lines = 2203
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+owns = ""
+capabilities = ["network"]
+consumers = ["pdomain_ocr_labeler_spa.adapters", "pdomain_ocr_labeler_spa.api", "pdomain_ocr_labeler_spa.core", "scripts"]
+
+[[module]]
+name = "unassigned"
+paths = []
+budget_lines = 107
+reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
