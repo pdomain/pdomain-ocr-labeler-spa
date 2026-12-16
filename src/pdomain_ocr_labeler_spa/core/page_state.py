@@ -96,6 +96,16 @@ from .review_counts import append_word_review_counts_best_effort
 if TYPE_CHECKING:
     from pdomain_book_contracts.annotation import PageKind
 
+    from .label_provenance import ReviewWrite
+
+
+def _node_extra(stored: ReviewWrite | None) -> dict[str, Any] | None:
+    """Copy review fields into the dict shape ``ProvenanceNode.extra`` accepts."""
+    if stored is None:
+        return None
+    payload: dict[str, Any] = dict(stored.node_extra())
+    return payload
+
 
 @dataclass(frozen=True)
 class PageLoadOutcome:
@@ -354,6 +364,9 @@ def save_page_to_store(
     page_id: Any,
     changes: list[dict[str, Any]],
     store: Any,  # LabelerPageStore — avoid circular import at runtime
+    review: ReviewWrite | None = None,
+    page_index: int | None = None,
+    kind: str = "review",
 ) -> None:
     """Fire a ``LabelerEdited`` event on the PageAggregate and persist.
 
@@ -373,15 +386,20 @@ def save_page_to_store(
 
     from pdomain_ops.pages import ProvenanceNode
 
+    from .label_provenance import commit_stored_review, preview_stored_review
+
+    stored = preview_stored_review(store=store, page_index=page_index, review=review)
     agg = store.get_page(page_id)
     prov_node = ProvenanceNode(
         id=f"labeler-{datetime.now(UTC).isoformat()}",
         source="labeler",
         tool="labeler-spa",
         timestamp=datetime.now(UTC),
+        extra=_node_extra(stored),
     )
     agg.labeler_edited(provenance_node=prov_node, changes=changes)
     store.save_page(agg)
+    commit_stored_review(store=store, page_index=page_index, kind=kind, review=review)
 
 
 def save_page_content_to_store(
@@ -391,6 +409,9 @@ def save_page_content_to_store(
     store: Any,  # LabelerPageStore — avoid circular import at runtime
     changes: list[dict[str, Any]] | None = None,
     labeler_sidecars: Any | None = None,
+    review: ReviewWrite | None = None,
+    page_index: int | None = None,
+    kind: str = "review",
 ) -> str:
     """Persist edited page *content* so it survives a fresh-store reload.
 
@@ -432,6 +453,7 @@ def save_page_content_to_store(
 
     from pdomain_ops.pages import ProvenanceNode
 
+    from .label_provenance import commit_stored_review, preview_stored_review
     from .labeler_sidecars import LabelerSidecars, content_dict_with_sidecars
 
     sidecars: LabelerSidecars | None
@@ -443,6 +465,7 @@ def save_page_content_to_store(
         # Accept a PageState-like object with char_*_map attributes.
         sidecars = LabelerSidecars.from_page_state(labeler_sidecars)
 
+    stored = preview_stored_review(store=store, page_index=page_index, review=review)
     agg = store.get_page(page_id)
     content = content_dict_with_sidecars(page, sidecars)
     content_hash = store.blobs.write(json.dumps(content).encode("utf-8"))
@@ -452,9 +475,11 @@ def save_page_content_to_store(
         tool="labeler-spa",
         timestamp=datetime.now(UTC),
         blob_refs=[content_hash],
+        extra=_node_extra(stored),
     )
     agg.labeler_edited(provenance_node=prov_node, changes=changes or [])
     store.save_page(agg)
+    commit_stored_review(store=store, page_index=page_index, kind=kind, review=review)
 
     # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-review-
     # next.md "A per-page count journal, written where the page is already

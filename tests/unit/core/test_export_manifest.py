@@ -161,3 +161,62 @@ def test_import_guard_skips_manifest_gracefully(tmp_path: Path) -> None:
         )
 
     assert not (export_root / "manifest.json").exists()
+
+
+def test_provenance_fields_survive_a_later_rewrite(tmp_path: Path) -> None:
+    """Unknown project fields stay on disk when another project is re-exported."""
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _write_export_manifest
+    from pdomain_ocr_labeler_spa.core.label_provenance import PageProvenance, plan_export
+
+    _invoke_write_manifest(
+        tmp_path,
+        project_id="proj-A",
+        exported_at="2026-06-10T10:00:00Z",
+        page_count=1,
+        tasks=[("detection", 1)],
+    )
+    _invoke_write_manifest(
+        tmp_path,
+        project_id="proj-B",
+        exported_at="2026-06-10T10:30:00Z",
+        page_count=2,
+        tasks=[("recognition", 4)],
+    )
+    manifest_path = tmp_path / "doctr-export" / "manifest.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["projects"]["proj-A"]["note"] = "keep-a"
+    data["projects"]["proj-B"]["note"] = "keep-b"
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    _invoke_write_manifest(
+        tmp_path,
+        project_id="proj-A",
+        exported_at="2026-06-10T11:00:00Z",
+        page_count=9,
+        tasks=[("detection", 3)],
+    )
+    kept = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert kept["projects"]["proj-A"]["page_count"] == 9
+    assert kept["projects"]["proj-A"]["note"] == "keep-a"
+    assert kept["projects"]["proj-B"]["note"] == "keep-b"
+    assert kept["projects"]["proj-B"]["page_count"] == 2
+
+    silver = PageProvenance(page_index=0, actor="llm", provenance_tier="llm_silver", eval_role="train")
+    plan = plan_export((silver,), "train")
+    _write_export_manifest(
+        export_root=tmp_path / "doctr-export",
+        project_id="proj-A",
+        exported_at="2026-06-10T12:00:00Z",
+        page_count=9,
+        task_stats=[SimpleNamespace(task="detection", item_count=3)],
+        provenance=plan,
+    )
+    stamped = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entry = stamped["projects"]["proj-A"]
+    assert entry["provenance_tier"] == "llm_silver"
+    assert entry["train_only"] is True
+    assert entry["dataset_split"] == "train"
+    assert entry["actor"] == "llm"
+    assert entry["pages"][0]["page_index"] == 0
+    assert entry["note"] == "keep-a"
+    assert stamped["projects"]["proj-B"]["note"] == "keep-b"

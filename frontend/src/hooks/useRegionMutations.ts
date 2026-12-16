@@ -280,6 +280,7 @@ export function useExportReviewedRegions(projectId: string, pageIndex: number) {
         detection_only: false,
         recognition_only: false,
         regions_only: true,
+        dataset_split: "train",
       };
       return apiRequest<ExportResponse>(
         `/api/projects/${encodeURIComponent(projectId)}/export`,

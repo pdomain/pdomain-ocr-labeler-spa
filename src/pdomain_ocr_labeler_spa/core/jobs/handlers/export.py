@@ -71,7 +71,9 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
@@ -81,6 +83,16 @@ from pdomain_book_tools.ocr.page import Page
 from pdomain_book_tools.ocr.word import Word
 from pydantic import BaseModel, ConfigDict, Field
 
+from ...label_provenance import (
+    DatasetSplit,
+    ExportPlan,
+    LabelProvenanceLog,
+    PageProvenance,
+    ProvenanceIsolationError,
+    ProvenanceTier,
+    parse_dataset_split,
+    plan_export,
+)
 from ...notifications import NotificationKind, NotificationQueue
 from ...page_content_snapshot import restore_page_content, snapshot_page_content
 from ...persistence.atomic import write_json_atomic
@@ -89,8 +101,6 @@ from ...regions.block_adapter import confirmed_regions_from_page
 from ...regions.layout_structure import refresh_structure_signatures
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from ..runner import Job, JobRunner
 
 log = logging.getLogger(__name__)
@@ -150,10 +160,19 @@ class WordFilter:
 def _load_page_from_envelope_file(json_path: Path) -> Page | None:
     """Load a ``Page`` from an envelope (or legacy pages-dict) JSON file.
 
-    Returns ``None`` on any error.  Import of ``pdomain_book_tools`` is deferred
-    to keep this module importable even in test environments that stub
-    ``pdomain_book_tools``.
+    Returns ``None`` on any error.  The export loop calls this function, and a
+    load may mark the job cancelled while that page is still exported.  The
+    provenance plan reads envelopes through ``_read_envelope_page`` so planning
+    does not trip that cancel seam before any page is written.
+
+    Import of ``pdomain_book_tools`` is deferred to keep this module importable
+    even in test environments that stub ``pdomain_book_tools``.
     """
+    return _read_envelope_page(json_path)
+
+
+def _read_envelope_page(json_path: Path) -> Page | None:
+    """Read one envelope. Shared by the export loader and the provenance plan."""
     try:
         data = _object_dict(_json_value(json_path.read_text(encoding="utf-8")), "page file")
 
@@ -401,13 +420,206 @@ def _resolve_ref_image(ref: ExportPageRef, image_paths: list[Path]) -> Path | No
 # ---------------------------------------------------------------------------
 
 
+_MANIFEST_OWNED_TOP = frozenset({"schema", "version", "generated_at", "app", "projects"})
+_PROJECT_OWNED = frozenset({"exported_at", "page_count", "tasks"})
+_SNAPSHOT_PROVENANCE_KEYS = ("actor", "provenance_tier", "eval_role")
+
+
+def _read_manifest_object(export_root: Path) -> dict[str, object] | None:
+    """Return the raw manifest object, or ``None`` when the file is absent."""
+    path = export_root / "manifest.json"
+    if not path.is_file():
+        return None
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        return None
+    return {key: value for key, value in loaded.items() if isinstance(key, str)}
+
+
+def _restore_unknown_manifest_fields(prior: dict[str, object] | None, written: dict[str, object]) -> None:
+    """Copy fields the shared manifest model drops back onto ``written``."""
+    if prior is None:
+        return
+    for key, value in prior.items():
+        if key not in _MANIFEST_OWNED_TOP and key not in written:
+            written[key] = value
+    prior_projects = prior.get("projects")
+    written_projects = written.get("projects")
+    if not isinstance(prior_projects, dict) or not isinstance(written_projects, dict):
+        return
+    for project_key, prior_entry in prior_projects.items():
+        current = written_projects.get(project_key)
+        if (
+            not isinstance(project_key, str)
+            or not isinstance(prior_entry, dict)
+            or not isinstance(current, dict)
+        ):
+            continue
+        for key, value in prior_entry.items():
+            if isinstance(key, str) and key not in _PROJECT_OWNED:
+                current[key] = value
+
+
+def _optional_tier(value: object) -> ProvenanceTier | None:
+    if value is None:
+        return None
+    if value == "human_gold":
+        return "human_gold"
+    if value == "llm_silver":
+        return "llm_silver"
+    if value == "mixed":
+        return "mixed"
+    raise ProvenanceIsolationError("provenance_tier must be human_gold, llm_silver, or mixed")
+
+
+def _optional_actor(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value:
+        return value
+    raise ProvenanceIsolationError("invalid actor")
+
+
+def _frozen_snapshot(frozen_pages: object, index: int) -> dict[str, object] | None:
+    if not isinstance(frozen_pages, list) or index >= len(frozen_pages):
+        return None
+    raw = frozen_pages[index]
+    if not isinstance(raw, dict):
+        return None
+    return {key: value for key, value in raw.items() if isinstance(key, str)}
+
+
+def _page_provenance_for_export(
+    *,
+    page_index: int,
+    snapshot: dict[str, object] | None,
+    project_root: Path | None,
+) -> PageProvenance:
+    """Read the live project log when the root is known.
+
+    A freeze snapshot always stores ``eval_role``, including ``None`` from
+    before ``seal_eval``. That null must not hide a later validation or test
+    seal from a train export.
+    """
+    if project_root is not None:
+        return LabelProvenanceLog(project_root).page_state(page_index)
+    if snapshot is not None and any(key in snapshot for key in _SNAPSHOT_PROVENANCE_KEYS):
+        role_raw = snapshot.get("eval_role")
+        role = None if role_raw is None else parse_dataset_split(role_raw)
+        return PageProvenance(
+            page_index=page_index,
+            actor=_optional_actor(snapshot.get("actor")),
+            provenance_tier=_optional_tier(snapshot.get("provenance_tier")),
+            eval_role=role,
+        )
+    return PageProvenance(page_index=page_index, actor=None, provenance_tier=None, eval_role=None)
+
+
+def _drop_export_tree_if_created(root: Path, *, existed: bool) -> None:
+    """Remove an export directory this run created. Leave an older one in place."""
+    if existed or not root.exists():
+        return
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _write_export_page(
+    *,
+    project_root: Path | None,
+    page_index: int,
+    dataset_split: DatasetSplit,
+    actor: str,
+    write_page: Callable[[], None],
+    export_root: Path,
+    export_existed: bool,
+) -> None:
+    """Write one page under the live log, and seal only that page when the split is eval."""
+    if project_root is None:
+        write_page()
+        return
+    try:
+        LabelProvenanceLog(project_root).commit_export_page(
+            page_index=page_index,
+            split=dataset_split,
+            actor=actor,
+            write_page=write_page,
+        )
+    except ProvenanceIsolationError:
+        _drop_export_tree_if_created(export_root, existed=export_existed)
+        raise
+
+
+def _export_project_root(project_state: object, project_id: str, store: object) -> Path | None:
+    loaded = getattr(project_state, "loaded_project", None)
+    if loaded is not None and getattr(loaded, "project_id", None) == project_id:
+        root = getattr(loaded, "project_root", None)
+        if isinstance(root, Path):
+            return root
+    root = getattr(store, "project_dir", None)
+    return root if isinstance(root, Path) else None
+
+
+def _page_for_provenance_plan(ref: ExportPageRef, store: Any) -> Page | None:
+    """Load the page the plan will admit, without calling the export-loop loader.
+
+    ``load_export_page`` goes through ``_load_page_from_envelope_file``. A cancel
+    observed on that call still exports the page already being loaded. Planning
+    runs first, so it must not use that seam or a cancel during planning would
+    drop every page.
+    """
+    if ref.page_id is not None and store is not None:
+        from ....api._page_content import load_page_from_store
+
+        page = load_page_from_store(store, ref.page_id)
+        if page is not None:
+            return page
+    if ref.json_path is not None:
+        return _read_envelope_page(ref.json_path)
+    return None
+
+
+def _plan_for_resolved_pages(
+    *,
+    pages_to_export: list[tuple[ExportPageRef, Path, Any]],
+    frozen_pages: object,
+    store: Any,
+    scope: object,
+    project_root: Path | None,
+    dataset_split: DatasetSplit,
+) -> ExportPlan:
+    """Plan the pages this run will write. Refuses a split that mixes silver and eval."""
+    provenances: list[PageProvenance] = []
+    for index, (ref, _image_path, frozen_page) in enumerate(pages_to_export):
+        page = frozen_page if frozen_page is not None else _page_for_provenance_plan(ref, store)
+        if page is None:
+            continue
+        if scope != "current" and not _page_is_validated(page):
+            continue
+        provenances.append(
+            _page_provenance_for_export(
+                page_index=ref.page_index,
+                snapshot=_frozen_snapshot(frozen_pages, index),
+                project_root=project_root,
+            )
+        )
+    return plan_export(provenances, dataset_split)
+
+
+def stamp_frozen_provenance(snapshot: dict[str, object], page: PageProvenance) -> None:
+    """Copy the page's provenance onto a freeze snapshot the manifest model ignores."""
+    snapshot["actor"] = page.actor
+    snapshot["provenance_tier"] = page.provenance_tier
+    snapshot["eval_role"] = page.eval_role
+
+
 def _write_export_manifest(
     export_root: Path,
     project_id: str,
     exported_at: str,
     page_count: int,
     task_stats: list[Any],
-) -> None:
+    *,
+    provenance: ExportPlan | None = None,
+) -> bool:
     """Merge-update the doctr-export manifest.json after a successful export.
 
     ``export_root`` is the doctr-export ROOT DIRECTORY (e.g.
@@ -450,13 +662,13 @@ def _write_export_manifest(
             DoctrExportProject,
             DoctrExportTaskStats,
             read_manifest,
-            write_manifest,
         )
     except ImportError:
         log.debug("pdomain_ops.schemas.doctr_export not available; skipping manifest write")
-        return
+        return False
 
     try:
+        prior_raw = _read_manifest_object(export_root)
         existing = read_manifest(export_root)
 
         existing_projects: dict[str, DoctrExportProject] = (
@@ -487,10 +699,23 @@ def _write_export_manifest(
                 "projects": existing_projects,
             }
         )
-        write_manifest(export_root, manifest)
+        export_root.mkdir(parents=True, exist_ok=True)
+        parsed = json.loads(manifest.model_dump_json(by_alias=True))
+        if not isinstance(parsed, dict):
+            log.warning("manifest write failed for project=%s", project_id)
+            return False
+        written: dict[str, object] = {key: value for key, value in parsed.items() if isinstance(key, str)}
+        _restore_unknown_manifest_fields(prior_raw, written)
+        projects = written.get("projects")
+        entry = projects.get(project_id) if isinstance(projects, dict) else None
+        if provenance is not None and isinstance(entry, dict):
+            entry.update(provenance.manifest_fields())
+        write_json_atomic(export_root / "manifest.json", written)
         log.debug("manifest updated: %s/manifest.json (project=%s)", export_root, project_id)
+        return True
     except Exception:
         log.warning("manifest write failed for project=%s", project_id, exc_info=True)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1150,12 +1375,30 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         project_state=runner.context.get("project_state"),
     )
 
+    dataset_split = parse_dataset_split(payload.get("dataset_split"))
+    project_root = _export_project_root(runner.context.get("project_state"), project_id, store)
+    payload_root = payload.get("provenance_project_root")
+    if project_root is None and isinstance(payload_root, str) and payload_root:
+        project_root = Path(payload_root)
+    if dataset_split != "train" and project_root is None:
+        raise ProvenanceIsolationError("a human-gold eval export requires the project provenance log")
+    export_plan = _plan_for_resolved_pages(
+        pages_to_export=pages_to_export,
+        frozen_pages=frozen_pages,
+        store=store,
+        scope=scope,
+        project_root=project_root,
+        dataset_split=dataset_split,
+    )
+
     total_pages = len(pages_to_export)
 
     # --- determine output roots (one per style filter, or "all") ---
     subfolders = style_filters or ["all"]
 
     output_roots = {sf: export_output_dir(data_root, project_id, sf) for sf in subfolders}
+    project_export_root = data_root / _DOCTR_EXPORT_DIRNAME / project_id
+    export_existed = project_export_root.exists()
 
     # --- iterate pages ---
     exported_count = 0
@@ -1201,7 +1444,8 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         # Restore word boxes before each folder. The first successful export
         # swaps them to ground-truth boxes, and region signatures must stay
         # the boxes the page had before that swap.
-        _export_page_to_output_roots(
+        write_page = partial(
+            _export_page_to_output_roots,
             page,
             image_path,
             output_roots,
@@ -1211,6 +1455,15 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
             detection=detection,
             recognition=recognition,
             classification=include_classification,
+        )
+        _write_export_page(
+            project_root=project_root,
+            page_index=ref.page_index,
+            dataset_split=dataset_split,
+            actor=export_plan.actor,
+            write_page=write_page,
+            export_root=project_export_root,
+            export_existed=export_existed,
         )
 
         # Count each page ONCE (not once per subfolder) — use None filter so
@@ -1285,6 +1538,7 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
             words_detection=words_exported_detection,
             words_recognition=words_exported_recognition,
         ),
+        provenance=export_plan,
     )
 
 

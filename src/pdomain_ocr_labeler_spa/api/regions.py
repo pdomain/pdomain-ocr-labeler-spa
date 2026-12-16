@@ -35,6 +35,7 @@ from pdomain_book_tools.ocr.word import Word
 from pydantic import BaseModel
 
 from ..core.jobs import JobRunner
+from ..core.label_provenance import LabelProvenanceLog, current_review_write
 from ..core.models import BBox
 from ..core.persistence.config_yaml import AppConfig
 from ..core.persistence.page_store import LabelerPageStore
@@ -58,6 +59,7 @@ from .dependencies import (
 )
 from .middleware.error_handler import ApiError
 from .pages import PagePayload
+from .review_provenance import guard_review_write
 from .words import (
     _check_project_and_page,
     _page_not_loaded,
@@ -75,7 +77,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/projects", tags=["regions"])
+router = APIRouter(
+    prefix="/api/projects",
+    tags=["regions"],
+    dependencies=[Depends(guard_review_write)],
+)
 
 _REGION_ID_KEY = "region_id"
 _SOURCE_PROPOSAL_ID_KEY = "source_proposal_id"
@@ -479,7 +485,11 @@ def _decision_persist_failed_response(*, proposal_id: str) -> JSONResponse:
 
 
 def _append_decision_or_error(
-    decision_log: RegionDecisionLog, decision: RegionDecision
+    decision_log: RegionDecisionLog,
+    decision: RegionDecision,
+    *,
+    project_root: Path | None = None,
+    page_index: int | None = None,
 ) -> JSONResponse | None:
     """Append ``decision``; return ``None`` on success or a 503 envelope on I/O failure.
 
@@ -498,6 +508,12 @@ def _append_decision_or_error(
             exc,
         )
         return _decision_persist_failed_response(proposal_id=decision.proposal_id)
+    if project_root is not None and page_index is not None:
+        LabelProvenanceLog(project_root).record(
+            page_index=page_index,
+            kind="region",
+            write=current_review_write(),
+        )
     return None
 
 
@@ -556,6 +572,8 @@ def _record_region_deletion(
                 actor="default",
                 decided_at=datetime.now(UTC).isoformat(),
             ),
+            project_root=project_root,
+            page_index=page_index,
         )
         if err is not None:
             return err
@@ -1145,6 +1163,8 @@ def accept_region_proposal(
                 actor="default",
                 decided_at=datetime.now(UTC).isoformat(),
             ),
+            project_root=project.project_root,
+            page_index=page_index,
         )
         if decision_err is not None:
             return decision_err
@@ -1247,6 +1267,8 @@ def reject_region_proposal(
             actor="default",
             decided_at=datetime.now(UTC).isoformat(),
         ),
+        project_root=project.project_root,
+        page_index=page_index,
     )
     if decision_err is not None:
         return decision_err
@@ -1355,6 +1377,8 @@ def unreject_region_proposal(
             actor="default",
             decided_at=datetime.now(UTC).isoformat(),
         ),
+        project_root=project.project_root,
+        page_index=page_index,
     )
     if decision_err is not None:
         return decision_err

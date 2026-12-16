@@ -19,8 +19,15 @@ from pdomain_ocr_labeler_spa.core.jobs.handlers.export import (
     WordFilter,
     _labeled_project_dir,
     _page_is_validated,
+    _page_provenance_for_export,
     _scan_labeled_pages,
+    _write_export_page,
     export_output_dir,
+)
+from pdomain_ocr_labeler_spa.core.label_provenance import (
+    LabelProvenanceLog,
+    PageProvenance,
+    ProvenanceIsolationError,
 )
 
 # ---------------------------------------------------------------------------
@@ -728,3 +735,68 @@ async def test_export_stats_not_doubled_for_two_style_export(tmp_path: Path) -> 
         f"Expected 2, got {result.get('words_exported_recognition')} — "
         "likely the double-count bug (counted once per style subfolder)"
     )
+
+
+def test_live_log_beats_a_null_frozen_eval_role(tmp_path: Path) -> None:
+    log = LabelProvenanceLog(tmp_path)
+    log.seal_eval(
+        (PageProvenance(page_index=0, actor="human", provenance_tier="human_gold", eval_role=None),),
+        "validation",
+        actor="human",
+    )
+    snapshot = {"actor": "human", "provenance_tier": "human_gold", "eval_role": None}
+    found = _page_provenance_for_export(page_index=0, snapshot=snapshot, project_root=tmp_path)
+    assert found.eval_role == "validation"
+
+
+def test_a_refused_export_keeps_an_older_project_directory(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    log = LabelProvenanceLog(project)
+    log.seal_eval(
+        (PageProvenance(page_index=0, actor="human", provenance_tier="human_gold", eval_role=None),),
+        "test",
+        actor="human",
+    )
+    export_root = tmp_path / "doctr-export" / "book"
+    export_root.mkdir(parents=True)
+    (export_root / "keep.txt").write_text("older export", encoding="utf-8")
+
+    def write_page() -> None:
+        raise AssertionError("a sealed page must not be written into train")
+
+    with pytest.raises(ProvenanceIsolationError, match="cannot enter a train export"):
+        _write_export_page(
+            project_root=project,
+            page_index=0,
+            dataset_split="train",
+            actor="human",
+            write_page=write_page,
+            export_root=export_root,
+            export_existed=True,
+        )
+    assert (export_root / "keep.txt").read_text(encoding="utf-8") == "older export"
+
+
+def test_a_refused_export_removes_a_directory_this_run_created(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    log = LabelProvenanceLog(project)
+    log.seal_eval(
+        (PageProvenance(page_index=0, actor="human", provenance_tier="human_gold", eval_role=None),),
+        "test",
+        actor="human",
+    )
+    export_root = tmp_path / "doctr-export" / "book"
+    export_root.mkdir(parents=True)
+    (export_root / "partial.txt").write_text("this run", encoding="utf-8")
+
+    with pytest.raises(ProvenanceIsolationError):
+        _write_export_page(
+            project_root=project,
+            page_index=0,
+            dataset_split="train",
+            actor="human",
+            write_page=lambda: None,
+            export_root=export_root,
+            export_existed=False,
+        )
+    assert not export_root.exists()
