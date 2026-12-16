@@ -165,7 +165,7 @@ doesn't exist yet, then launches `pdomain-ocr-labeler-ui` (no `--reload`,
 no Vite). At startup the server prints a one-line `device: …` banner
 (e.g. `device: cuda:0 (NVIDIA …)` or `device: cpu`) so you can confirm
 whether torch picked up the local GPU before kicking off OCR. The
-default URL is <http://127.0.0.1:8080> and a browser tab opens
+default URL is <http://127.0.0.1:12080> and a browser tab opens
 automatically once the listener is up.
 
 To force a fresh frontend bundle, run `just frontend-build` before

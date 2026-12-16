@@ -24,7 +24,7 @@ useJobProgress.ts itself is correct — it was already fixed in commit
 1c6e313 to listen for "complete" / "error" SSE event types in addition
 to "progress".
 
-This test targets http://localhost:8080 (the running dev server) with
+This test targets http://localhost:12080 (the running dev server) with
 the real project. It skips when the server or project is unavailable.
 
 Run:
@@ -41,7 +41,7 @@ from playwright.sync_api import Page
 
 # ── Constants ─────────────────────────────────────────────────────────────────
 
-BASE_URL = "http://localhost:8080"
+BASE_URL = "http://localhost:12080"
 PROJECT_ID = "projectID629292e7559a8"
 PAGE_URL = f"{BASE_URL}/projects/{PROJECT_ID}/pages/pageno/1"
 

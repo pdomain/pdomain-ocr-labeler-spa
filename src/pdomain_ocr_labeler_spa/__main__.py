@@ -122,7 +122,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--port",
         type=_tcp_port,  # B-70
         default=None,
-        help="bind port (default 8080; PDLABELER_PORT env)",
+        help="bind port (default 12080; PDLABELER_PORT env)",
     )
     p.add_argument(
         "--reload",
@@ -264,7 +264,7 @@ def _open_when_ready(
         webbrowser.open(url, new=1)
 
 
-_DEFAULT_PORT: int = 8080
+_DEFAULT_PORT: int = 12080
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,7 +281,7 @@ def main(argv: list[str] | None = None) -> int:
     # explicitly passed (see ``_build_overrides``).
     #
     # Issue #323: port resolution happens BEFORE Settings is built so that
-    # the resolved port flows into Settings (not the default 8080).
+    # the resolved port flows into Settings (not the default 12080).
     # Determine whether the user explicitly set a port via CLI or env.
     _env_port_str = _os.environ.get("PDLABELER_PORT")
     _explicit_port = args.port is not None or _env_port_str is not None

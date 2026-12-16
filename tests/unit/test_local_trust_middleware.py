@@ -27,6 +27,9 @@ class TestLocalTrustConstants:
         assert "http://127.0.0.1:5173" in _LOCALHOST_ORIGINS
 
     def test_localhost_origins_include_production_port(self) -> None:
+        assert "http://localhost:12080" in _LOCALHOST_ORIGINS
+        assert "http://127.0.0.1:12080" in _LOCALHOST_ORIGINS
+        # Container builds pin PDLABELER_PORT=8080.
         assert "http://localhost:8080" in _LOCALHOST_ORIGINS
         assert "http://127.0.0.1:8080" in _LOCALHOST_ORIGINS
 

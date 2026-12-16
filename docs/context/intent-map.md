@@ -47,6 +47,10 @@ These need another repository, or a short decision, before more labeler code.
 
 Worth doing, and not scheduled.
 
+- Complete the [Sprawl charters, build-scratch routing, and Git hygiene plan](../plans/2026-12-16-sprawl-charters-and-repo-hygiene.md)
+  carried forward from the 2026-12-06 `rs-labeler` close-up (eight empty `owns` charters in
+  `agent-practice-sprawl.toml`, build-scratch scripts/worktree hook, and review of remaining legacy
+  worktrees, branches, and the `feature/page-kind-payload` stash).
 - Global jobs history, and export history beyond the saved-export list in the dialog. Appearance preferences stay in
   localStorage. App preference persistence is a no-op.
 - Mixed-selection and mutation-error browser coverage for multi-line editing. Existing browser tests are not a fresh

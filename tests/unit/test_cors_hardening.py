@@ -11,6 +11,7 @@ Slice 5: combined smoke tests.
 
 from __future__ import annotations
 
+import pytest
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
@@ -183,12 +184,15 @@ def test_healthz_cross_origin_not_blocked(client: TestClient) -> None:
     assert resp.status_code != 403
 
 
-def test_local_trust_does_not_block_source_root_same_origin(client: TestClient, tmp_path) -> None:
+@pytest.mark.parametrize("origin", ["http://localhost:12080", "http://localhost:8080"])
+def test_local_trust_does_not_block_source_root_same_origin(
+    client: TestClient, tmp_path, origin: str
+) -> None:
     """POST /api/projects/source-root with localhost origin must pass."""
     resp = client.post(
         "/api/projects/source-root",
         json={"path": str(tmp_path)},
-        headers={"Origin": "http://localhost:8080"},
+        headers={"Origin": origin},
     )
     # Must not be 403 from LocalTrustMiddleware (may be 400/422 from validation)
     assert resp.status_code != 403

@@ -74,9 +74,9 @@ when needed; a direct backend-only development launch can run without it.
 ```sh
 just test            # pytest — main backend feedback loop
 just lint            # ruff lint fixes
-uv run pdomain-ocr-labeler-ui --no-browser --port 8080
-curl http://127.0.0.1:8080/healthz
-curl http://127.0.0.1:8080/env.js
+uv run pdomain-ocr-labeler-ui --no-browser --port 12080
+curl http://127.0.0.1:12080/healthz
+curl http://127.0.0.1:12080/env.js
 ```
 
 ### Two-process dev loop (Vite + FastAPI)
@@ -85,11 +85,11 @@ Once you've run `just frontend-install`, the standard pgdp-prep-style
 dev loop works:
 
 ```sh
-# terminal 1 — FastAPI on :8080 with --reload
+# terminal 1 — FastAPI on :12080 with --reload
 just dev
 
 # terminal 2 — Vite dev server on :5173. The Vite-side proxy
-# forwards /api, /image-cache, /env.js back to :8080 (see
+# forwards /api, /image-cache, /env.js back to :12080 (see
 # `frontend/vite.config.ts`).
 just frontend-dev
 ```

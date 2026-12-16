@@ -120,7 +120,7 @@ def test_main_prints_device_line_before_listening(
     with (
         patch.object(main_mod, "uvicorn") as mock_uvicorn,
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         mock_uvicorn.run.side_effect = lambda *a, **kw: None
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
@@ -239,14 +239,14 @@ def test_cli_omitted_flag_does_not_override_env(monkeypatch: pytest.MonkeyPatch,
             pass  # port always "free"
 
         def getsockname(self) -> tuple[str, int]:
-            return ("127.0.0.1", 8080)
+            return ("127.0.0.1", 12080)
 
     monkeypatch.chdir(tmp_path)
 
     with (
         patch.object(main_mod, "uvicorn") as mock_uvicorn,
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         mock_uvicorn.run.side_effect = _capture_run
         # No --data-root passed; env value should persist into Settings.
@@ -344,7 +344,7 @@ def test_main_does_not_open_browser_when_reload_true(monkeypatch: pytest.MonkeyP
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser") as mock_wb,
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--reload", "--data-root", str(tmp_path)])
 
@@ -363,7 +363,7 @@ def test_main_does_not_open_browser_when_no_browser(monkeypatch: pytest.MonkeyPa
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser") as mock_wb,
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
@@ -398,10 +398,10 @@ def test_main_opens_browser_in_default_mode(monkeypatch: pytest.MonkeyPatch, tmp
             pass
 
         def bind(self, addr: tuple[str, int]) -> None:
-            pass  # port 8080 is "free"
+            pass  # port 12080 is "free"
 
         def getsockname(self) -> tuple[str, int]:
-            return ("127.0.0.1", 8080)
+            return ("127.0.0.1", 12080)
 
     monkeypatch.setattr(main_mod._socket, "create_connection", lambda *_a, **_kw: _FakeSock())
 
@@ -410,7 +410,7 @@ def test_main_opens_browser_in_default_mode(monkeypatch: pytest.MonkeyPatch, tmp
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser") as mock_wb,
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--data-root", str(tmp_path)])
         # Wait for the daemon poller thread to finish before asserting.
@@ -422,7 +422,7 @@ def test_main_opens_browser_in_default_mode(monkeypatch: pytest.MonkeyPatch, tmp
     mock_wb.open.assert_called_once()
     # Bound URL respects defaults.
     (call_url,), _kwargs = mock_wb.open.call_args
-    assert call_url == "http://127.0.0.1:8080"
+    assert call_url == "http://127.0.0.1:12080"
 
 
 # ── Path overrides (data-root, projects-root, project_dir) ────────────────
@@ -450,7 +450,7 @@ def test_data_root_cli_flag_threads_into_settings(tmp_path: Path) -> None:
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--data-root", str(target), "--no-browser"])
 
@@ -476,7 +476,7 @@ def test_projects_root_cli_flag_threads_into_settings(tmp_path: Path) -> None:
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(
             [
@@ -509,7 +509,7 @@ def test_project_dir_positional_threads_into_settings(tmp_path: Path) -> None:
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(
             [
@@ -554,7 +554,7 @@ def test_no_overrides_omits_path_keys_entirely(monkeypatch: pytest.MonkeyPatch) 
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         main(["--no-browser"])
 
@@ -641,14 +641,14 @@ def test_valid_high_port_still_accepted() -> None:
 
     Sanity that the port validator only rejects out-of-range, not
     "unusual" ports. 65535 is the upper bound; 1 is the lower; the
-    default 8080 stays accepted of course.
+    default 12080 stays accepted of course.
     """
     args1 = _parse_args(["--port", "1"])
     assert args1.port == 1
     args2 = _parse_args(["--port", "65535"])
     assert args2.port == 65535
-    args3 = _parse_args(["--port", "8080"])
-    assert args3.port == 8080
+    args3 = _parse_args(["--port", "12080"])
+    assert args3.port == 12080
 
 
 def test_valid_host_still_accepted() -> None:
@@ -723,7 +723,7 @@ def test_main_with_none_argv_reads_sys_argv(monkeypatch: pytest.MonkeyPatch, tmp
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(None)
     assert rc == 0
@@ -858,7 +858,7 @@ def test_verbose_flag_sets_log_level_in_settings(monkeypatch: pytest.MonkeyPatch
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--verbose", "--verbose", "--no-browser", "--data-root", str(tmp_path)])
 
@@ -892,7 +892,7 @@ def test_single_verbose_flag_preserves_info_level(monkeypatch: pytest.MonkeyPatc
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--verbose", "--no-browser", "--data-root", str(tmp_path)])
 
@@ -921,7 +921,7 @@ def test_no_verbose_flag_uses_default_info_level(monkeypatch: pytest.MonkeyPatch
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
         patch.object(main_mod, "Settings", side_effect=_capture_settings),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
@@ -941,7 +941,7 @@ def _clear_pdlabeler_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_default_port_free_no_scan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """When default port 8080 is free, bootstrap_spa returns 8080 and
+    """When default port 12080 is free, bootstrap_spa returns 12080 and
     uvicorn is called with it. No stderr notice should be emitted.
 
     Port resolution now delegates to ``pdomain_ops.suite.bootstrap_spa``;
@@ -959,22 +959,22 @@ def test_default_port_free_no_scan(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     with (
         patch.object(main_mod, "uvicorn") as mock_uv,
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080) as mock_bsp,
+        patch.object(main_mod, "bootstrap_spa", return_value=12080) as mock_bsp,
     ):
         mock_uv.run.side_effect = _capture_run
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
     assert rc == 0
-    assert captured["kwargs"]["port"] == 8080
+    assert captured["kwargs"]["port"] == 12080
     mock_bsp.assert_called_once_with(
-        preferred=8080,
+        preferred=12080,
         caller_package="pdomain_ocr_labeler_spa",
         port_env="PDLABELER_PORT",
     )
 
 
 def test_auto_port_scan_when_default_busy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """When bootstrap_spa returns a shifted port (e.g. 8082), uvicorn
+    """When bootstrap_spa returns a shifted port (e.g. 12082), uvicorn
     starts on that port and .pdlabeler-port is written with it.
 
     The actual port-scanning logic lives in pdomain-ops; here we just
@@ -993,20 +993,20 @@ def test_auto_port_scan_when_default_busy(monkeypatch: pytest.MonkeyPatch, tmp_p
     with (
         patch.object(main_mod, "uvicorn") as mock_uv,
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8082),
+        patch.object(main_mod, "bootstrap_spa", return_value=12082),
     ):
         mock_uv.run.side_effect = _capture_run
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
     assert rc == 0
-    assert captured["kwargs"]["port"] == 8082
-    assert port_file.read_text() == "8082"
+    assert captured["kwargs"]["port"] == 12082
+    assert port_file.read_text() == "12082"
 
 
 def test_auto_port_prints_notice_to_stderr(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """When bootstrap_spa returns a port != 8080, a notice is printed to
+    """When bootstrap_spa returns a port != 12080, a notice is printed to
     stderr so users know the address has shifted."""
     _clear_pdlabeler_env(monkeypatch)
 
@@ -1015,13 +1015,13 @@ def test_auto_port_prints_notice_to_stderr(
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8081),
+        patch.object(main_mod, "bootstrap_spa", return_value=12081),
     ):
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
     assert rc == 0
     err = capsys.readouterr().err
-    assert "Port 8080 in use" in err
+    assert "Port 12080 in use" in err
 
 
 def test_bootstrap_spa_runtime_error_exits(
@@ -1042,7 +1042,7 @@ def test_bootstrap_spa_runtime_error_exits(
         patch.object(
             main_mod,
             "bootstrap_spa",
-            side_effect=RuntimeError("Could not find a free port in range [8080, 8180)"),
+            side_effect=RuntimeError("Could not find a free port in range [12080, 12180)"),
         ),
         pytest.raises(SystemExit) as exc_info,
     ):
@@ -1204,14 +1204,14 @@ def test_port_file_written_on_start(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     with (
         patch.object(main_mod, "uvicorn"),
         patch.object(main_mod, "webbrowser"),
-        patch.object(main_mod, "bootstrap_spa", return_value=8080),
+        patch.object(main_mod, "bootstrap_spa", return_value=12080),
     ):
         rc = main(["--no-browser", "--data-root", str(tmp_path)])
 
     assert rc == 0
     port_file = tmp_path / ".pdlabeler-port"
     assert port_file.exists(), ".pdlabeler-port was not written"
-    assert port_file.read_text().strip() == "8080"
+    assert port_file.read_text().strip() == "12080"
 
 
 def test_register_self_called_with_actual_port(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1243,7 +1243,7 @@ def test_register_self_called_with_actual_port(monkeypatch: pytest.MonkeyPatch, 
     assert len(bsp_calls) == 1
     kw = bsp_calls[0]
     assert kw.get("caller_package") == "pdomain_ocr_labeler_spa"
-    assert kw.get("preferred") == 8080
+    assert kw.get("preferred") == 12080
     assert kw.get("port_env") == "PDLABELER_PORT"
 
 

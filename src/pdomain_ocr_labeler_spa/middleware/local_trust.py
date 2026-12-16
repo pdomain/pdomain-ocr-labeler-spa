@@ -40,8 +40,10 @@ from starlette.responses import JSONResponse, Response
 _LOCALHOST_ORIGINS: frozenset[str] = frozenset(
     {
         "http://localhost",
-        "http://localhost:8080",
+        "http://localhost:12080",
         "http://127.0.0.1",
+        "http://127.0.0.1:12080",
+        "http://localhost:8080",
         "http://127.0.0.1:8080",
         "http://localhost:5173",
         "http://127.0.0.1:5173",

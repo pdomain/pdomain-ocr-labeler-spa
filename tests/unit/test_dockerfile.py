@@ -24,7 +24,8 @@ Load-bearing invariants (each has a regression here):
   failure mode, but the test catches it pre-build).
 * The runtime ``ENTRYPOINT``/``CMD`` invokes the canonical console
   script from ``[project.scripts]`` (``pdomain-ocr-labeler-ui``).
-* ``EXPOSE 8080`` matches the labeler's default port (specs/15 §3).
+* ``ENV PDLABELER_PORT=8080`` and ``EXPOSE 8080`` pin the container's runtime
+  port to 8080 (while the native host default is 12080).
 * ``.dockerignore`` exists and excludes the obvious local-noise paths
   (``.git``, ``__pycache__``, ``frontend/node_modules``, ``.venv``)
   so we don't accidentally inflate the build context or leak local
@@ -199,10 +200,13 @@ def test_runtime_entrypoint_invokes_console_script() -> None:
 
 
 def test_runtime_exposes_port_8080() -> None:
-    """8080 is the labeler's default port (specs/15 §3). The container
-    must EXPOSE it so `docker run -P` wires the host port automatically
-    and so image-introspection tooling sees the correct port."""
+    """The container pins ``PDLABELER_PORT=8080`` and ``EXPOSE 8080`` so
+    ``docker run -p 8080:8080`` and ``docker run -P`` keep the container
+    contract stable even though the native host default is 12080."""
     text = _dockerfile_text()
+    assert re.search(r"^ENV\s+PDLABELER_PORT=8080\b", text, re.MULTILINE), (
+        "Dockerfile must set ENV PDLABELER_PORT=8080"
+    )
     assert re.search(r"^EXPOSE\s+8080\b", text, re.MULTILINE), "Dockerfile must EXPOSE 8080"
 
 

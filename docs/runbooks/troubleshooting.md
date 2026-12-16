@@ -67,14 +67,14 @@ git commit -m "chore: regenerate openapi types"
 ## Port file (`.pdlabeler-port`) issues
 
 **Symptom:** Vite dev server (`just frontend-dev`) proxies to the wrong port.
-API calls in the browser go to `:8080` even though the backend is on a
+API calls in the browser go to `:12080` even though the backend is on a
 different port.
 
 **Cause:** `__main__.py` writes the resolved port to `.pdlabeler-port` in the
 current working directory every time it starts.
 (`src/pdomain_ocr_labeler_spa/__main__.py:346`, source-checked 2026-06-01)
 `vite.config.ts` reads this file; if the file is absent it falls back to
-`8080`.
+`12080`.
 (`frontend/vite.config.ts`, source-checked 2026-06-01)
 
 **Fix:** Start the backend before the Vite dev server. If the file is stale
@@ -84,7 +84,7 @@ overwrites `.pdlabeler-port` on every startup.
 **Port in use:** If `PDLABELER_PORT` or `--port` is set and that port is
 already bound, the server prints `Error: Port NNNN is already in use` and
 exits. Without an explicit port, the backend auto-selects the next free port
-starting from `8080` using `pdomain_ops.suite.bootstrap_spa`.
+starting from `12080` using `pdomain_ops.suite.bootstrap_spa`.
 
 ---
 
