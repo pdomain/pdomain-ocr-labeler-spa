@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -484,6 +485,10 @@ def _decision_persist_failed_response(*, proposal_id: str) -> JSONResponse:
     )
 
 
+class _DecisionAppendError(OSError):
+    """The region decision journal write failed."""
+
+
 def _append_decision_or_error(
     decision_log: RegionDecisionLog,
     decision: RegionDecision,
@@ -498,9 +503,20 @@ def _append_decision_or_error(
     guards — no route in this codebase lets a reachable request fall through to the
     catch-all handler's 500.
     """
+    scope = (
+        LabelProvenanceLog(project_root).review_mutation(
+            page_index=page_index, kind="region", write=current_review_write()
+        )
+        if project_root is not None and page_index is not None
+        else nullcontext()
+    )
     try:
-        decision_log.append(decision)
-    except OSError as exc:
+        with scope:
+            try:
+                decision_log.append(decision)
+            except OSError as exc:
+                raise _DecisionAppendError(str(exc)) from exc
+    except _DecisionAppendError as exc:
         log.warning(
             "decision log append failed proposal_id=%s run_id=%s: %s",
             decision.proposal_id,
@@ -508,12 +524,6 @@ def _append_decision_or_error(
             exc,
         )
         return _decision_persist_failed_response(proposal_id=decision.proposal_id)
-    if project_root is not None and page_index is not None:
-        LabelProvenanceLog(project_root).record(
-            page_index=page_index,
-            kind="region",
-            write=current_review_write(),
-        )
     return None
 
 

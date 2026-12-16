@@ -20,8 +20,10 @@ from pdomain_ocr_labeler_spa.api.typography import (
     append_typography_corrections_batch,
 )
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _write_export_manifest
+from pdomain_ocr_labeler_spa.core.jobs.handlers import export as export_handler
+from pdomain_ocr_labeler_spa.core.jobs.handlers.export import ExportPublicationError, _write_export_manifest
 from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import ExportGateError, _run_export
+from pdomain_ocr_labeler_spa.core.label_provenance import LabelProvenanceLog
 from pdomain_ocr_labeler_spa.core.models import PageSource, Project
 from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, save_page_content_to_store
 from pdomain_ocr_labeler_spa.core.persistence.book_labeling_manifest import (
@@ -267,6 +269,67 @@ def test_cli_export_store_first_non_zero_pages(tmp_path: Path) -> None:
     assert data["projects"]["book1"]["page_count"] >= 1
     assert data["projects"]["book1"]["tasks"]["detection"]["item_count"] == 2
     assert data["projects"]["book1"]["tasks"]["recognition"]["item_count"] == 2
+
+
+def test_cli_eval_manifest_failure_preserves_prior_dataset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = tmp_path / "book1"
+    data_root = tmp_path / "data"
+    image = project_dir / "001.png"
+    _write_real_png(image)
+    project = Project(
+        project_id="book1",
+        project_root=project_dir,
+        image_paths=[image],
+        ground_truth_map={},
+        total_pages=1,
+    )
+    _seed_store_saved_page(project_dir, project)
+
+    export_root = data_root / "doctr-export-validation"
+    prior_output = export_root / "book1"
+    prior_output.mkdir(parents=True)
+    prior_label = prior_output / "existing.txt"
+    _ = prior_label.write_bytes(b"old gold data")
+    assert _write_export_manifest(
+        export_root=export_root,
+        project_id="book1",
+        exported_at="2026-12-16T00:00:00Z",
+        page_count=1,
+        task_stats=[],
+    )
+    manifest = export_root / "manifest.json"
+    prior_manifest = manifest.read_bytes()
+    write_json = export_handler.write_json_atomic
+
+    def fail_manifest(path: Path, data: object) -> None:
+        if path == manifest:
+            raise OSError("manifest write failed")
+        write_json(path, data)
+
+    monkeypatch.setattr(export_handler, "write_json_atomic", fail_manifest)
+    with pytest.raises(ExportPublicationError, match="could not write DocTR export manifest"):
+        asyncio.run(
+            _run_export(
+                data_root=data_root,
+                project_id="book1",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=0,
+                project_root=project_dir,
+                dataset_split="validation",
+            )
+        )
+
+    assert tuple(prior_output.iterdir()) == (prior_label,)
+    assert prior_label.read_bytes() == b"old gold data"
+    assert manifest.read_bytes() == prior_manifest
+    assert LabelProvenanceLog(project_dir).page_state(0).eval_role is None
+    assert not list(data_root.glob(".doctr-export-*"))
 
 
 @pytest.mark.integration

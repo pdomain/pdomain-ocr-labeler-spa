@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 
 def _invoke_write_manifest(
     tmp_path: Path,
@@ -220,3 +222,83 @@ def test_provenance_fields_survive_a_later_rewrite(tmp_path: Path) -> None:
     assert entry["pages"][0]["page_index"] == 0
     assert entry["note"] == "keep-a"
     assert stamped["projects"]["proj-B"]["note"] == "keep-b"
+
+
+def test_export_history_reports_each_split(tmp_path: Path) -> None:
+    from pdomain_ocr_labeler_spa.api.export import _export_manifests_for_project
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _write_export_manifest, export_dataset_root
+    from pdomain_ocr_labeler_spa.core.label_provenance import DatasetSplit, PageProvenance, plan_export
+
+    silver = PageProvenance(page_index=0, actor="llm", provenance_tier="llm_silver", eval_role="train")
+    gold = PageProvenance(page_index=1, actor="human", provenance_tier="human_gold", eval_role=None)
+    cases: tuple[tuple[DatasetSplit, PageProvenance, int], ...] = (
+        ("validation", gold, 11),
+        ("train", silver, 12),
+    )
+    for split, page, hour in cases:
+        assert _write_export_manifest(
+            export_root=export_dataset_root(tmp_path, split),
+            project_id="book",
+            exported_at=f"2026-12-16T{hour}:00:00Z",
+            page_count=1,
+            task_stats=[],
+            provenance=plan_export((page,), split),
+        )
+
+    rows = _export_manifests_for_project(tmp_path, "book")
+    assert [(row.dataset_split, row.provenance_tier, row.train_only) for row in rows] == [
+        ("train", "llm_silver", True),
+        ("validation", "human_gold", False),
+    ]
+
+
+def test_later_human_gold_train_export_keeps_existing_silver_train_only(tmp_path: Path) -> None:
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _write_export_manifest, export_dataset_root
+    from pdomain_ocr_labeler_spa.core.label_provenance import PageProvenance, plan_export
+
+    root = export_dataset_root(tmp_path, "train")
+    silver = PageProvenance(page_index=0, actor="llm", provenance_tier="llm_silver", eval_role="train")
+    gold = PageProvenance(page_index=1, actor="human", provenance_tier="human_gold", eval_role=None)
+    for page in (silver, gold):
+        assert _write_export_manifest(
+            export_root=root,
+            project_id="book",
+            exported_at="2026-12-16T12:00:00Z",
+            page_count=1,
+            task_stats=[],
+            provenance=plan_export((page,), "train"),
+        )
+
+    manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    entry = manifest["projects"]["book"]
+    assert entry["train_only"] is True
+    assert entry["provenance_tier"] == "mixed"
+    assert [page["provenance_tier"] for page in entry["pages"]] == ["llm_silver", "human_gold"]
+
+
+def test_legacy_eval_export_does_not_get_reused(tmp_path: Path) -> None:
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import (
+        _write_export_manifest,
+        guard_legacy_eval_output,
+    )
+    from pdomain_ocr_labeler_spa.core.label_provenance import (
+        PageProvenance,
+        ProvenanceIsolationError,
+        plan_export,
+    )
+
+    gold = PageProvenance(page_index=0, actor="human", provenance_tier="human_gold", eval_role=None)
+    root = tmp_path / "doctr-export"
+    (root / "book").mkdir(parents=True)
+    assert _write_export_manifest(
+        export_root=root,
+        project_id="book",
+        exported_at="2026-12-16T12:00:00Z",
+        page_count=1,
+        task_stats=[],
+        provenance=plan_export((gold,), "test"),
+    )
+
+    with pytest.raises(ProvenanceIsolationError, match="legacy eval artifacts"):
+        guard_legacy_eval_output(tmp_path, "book")
+    guard_legacy_eval_output(tmp_path, "different-book")

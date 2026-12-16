@@ -32,7 +32,7 @@ from pydantic import BaseModel, field_validator, model_validator
 
 from ..core.jobs import JobRunner
 from ..core.jobs.handlers._labeling_page_lease import leased_labeling_page
-from ..core.jobs.handlers.export import SAFE_EXPORT_LABEL_RE, validate_export_label
+from ..core.jobs.handlers.export import SAFE_EXPORT_LABEL_RE, export_dataset_root, validate_export_label
 from ..core.persistence.page_store import LabelerPageStore
 from ..core.project_state import ProjectState
 from ..settings import Settings
@@ -141,12 +141,7 @@ class ExportResponse(BaseModel):
 
 
 class ExportManifest(BaseModel):
-    """One past export for a project — Wave 1.0 remap of doctr-export disk.
-
-    Disk source: ``<data_root>/doctr-export/manifest.json`` entry under
-    ``projects[project_id]``. Remap documented in
-    ``docs/context/decisions.md`` (2026-07-21 Export list API).
-    """
+    """One saved project export for a dataset split."""
 
     job_id: str
     scope: str
@@ -158,21 +153,27 @@ class ExportManifest(BaseModel):
     dataset_split: str | None = None
 
 
-def _manifest_path(data_root: Path) -> Path:
-    return Path(data_root) / "doctr-export" / "manifest.json"
-
-
 class ExportHistoryUnreadableError(Exception):
     """The on-disk export manifest exists but cannot be interpreted."""
 
 
 def _export_manifests_for_project(data_root: Path, project_id: str) -> list[ExportManifest]:
-    """Map this project's manifest entry to API rows; disk keeps one export per project."""
+    """Return the latest export for this project in each dataset split."""
+    rows: list[ExportManifest] = []
+    for split in ("train", "validation", "test"):
+        root = export_dataset_root(data_root, split)
+        row = _read_export_manifest(root, project_id)
+        if row is not None:
+            rows.append(row)
+    return sorted(rows, key=lambda row: row.created_at, reverse=True)
+
+
+def _read_export_manifest(export_root: Path, project_id: str) -> ExportManifest | None:
     import json
 
-    path = _manifest_path(data_root)
+    path = export_root / "manifest.json"
     if not path.is_file():
-        return []
+        return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -183,7 +184,7 @@ def _export_manifests_for_project(data_root: Path, project_id: str) -> list[Expo
     if not isinstance(projects, dict):
         raise ExportHistoryUnreadableError(f"{path} has no projects map")
     if project_id not in projects:
-        return []
+        return None
     entry = projects[project_id]
     if not isinstance(entry, dict):
         raise ExportHistoryUnreadableError(f"{path} has a malformed entry for {project_id}")
@@ -203,18 +204,16 @@ def _export_manifests_for_project(data_root: Path, project_id: str) -> list[Expo
             tasks[task_name] = {"item_count": int(count)}
     tier = entry.get("provenance_tier")
     split = entry.get("dataset_split")
-    return [
-        ExportManifest(
-            job_id=f"doctr-export:{project_id}:{exported_at}",
-            scope="project",
-            created_at=exported_at,
-            page_count=page_count,
-            tasks=tasks,
-            provenance_tier=tier if isinstance(tier, str) else None,
-            train_only=entry.get("train_only") is True,
-            dataset_split=split if isinstance(split, str) else None,
-        )
-    ]
+    return ExportManifest(
+        job_id=f"{export_root.name}:{project_id}:{exported_at}",
+        scope="project",
+        created_at=exported_at,
+        page_count=page_count,
+        tasks=tasks,
+        provenance_tier=tier if isinstance(tier, str) else None,
+        train_only=entry.get("train_only") is True,
+        dataset_split=split if isinstance(split, str) else None,
+    )
 
 
 def _freeze_selected_page(
@@ -505,13 +504,7 @@ def list_exports(
     project_id: str,
     settings: Settings = Depends(get_settings),
 ) -> JSONResponse:
-    """``GET /api/projects/{id}/exports`` — this project's saved export.
-
-    Spec §5.9 line 326. Reads ``doctr-export/manifest.json`` and remaps this
-    project's entry to ``ExportManifest`` (Wave 1.0–1.1). Missing manifest or
-    unknown project → empty list. Unreadable manifest → 500
-    ``export_history_unreadable``, so a failed read never looks like no export.
-    """
+    """List the project's saved export for each dataset split."""
     try:
         rows = _export_manifests_for_project(Path(settings.data_root), project_id)
     except ExportHistoryUnreadableError:

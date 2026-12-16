@@ -124,11 +124,9 @@ one line per export run with the style label (or "all") + counts.
 
 The Saved Export section reads `GET /api/projects/{id}/exports` each time the
 dialog opens and after each finished run, so a reload still shows the saved
-export. The manifest keeps one export per project. The section has separate
-loading, empty, and failed states. A missing manifest or a project with no entry
-returns an empty list. A manifest that cannot be read returns 500
-`export_history_unreadable`, which the dialog shows as a failure rather than as
-no previous export.
+export. It shows the latest export for the project in each split. The list is
+empty when no split has an entry. An unreadable manifest returns HTTP 500 with
+`export_history_unreadable`, which the dialog shows as a load failure.
 
 ---
 
@@ -197,25 +195,29 @@ The pdomain-book-tools API used:
 ## 4. Output layout
 
 ```
-<data>/doctr-export/<project_id>/<subfolder>/
+<data>/<export_root>/<project_id>/<subfolder>/
 ├── detection/
 │   ├── images/<prefix>_<page_index>.png
 │   └── labels.json
 └── recognition/
     ├── images/<prefix>_<page_index>_<word>.png
+    ├── glyph_features.json
     └── labels.json
 ```
+
+`<export_root>` is `doctr-export` for training, `doctr-export-validation` for validation, and
+`doctr-export-test` for test. Each split has its own project outputs and manifest.
+Pages with `llm_silver` or `mixed` provenance can enter only the training split.
 
 `<subfolder>` is:
 
 - `"all"` if no style filter.
-- The style label (e.g. `"italics"`) if a single style is selected.
-- `"classification"` if `include_classification=true`.
+- The style label (e.g. `"italics"`) for each selected style.
 
 `<prefix>` defaults to `<project_id>`.
 
-`labels.json` schema is owned by `pdomain_book_tools` (DocTR convention);
-SPA doesn't reshape it.
+`pdomain_book_tools` owns the DocTR `labels.json` schema. The glyph sidecar is
+present when the export includes reviewed glyph annotations.
 
 ---
 
@@ -223,11 +225,11 @@ SPA doesn't reshape it.
 
 `pdomain-ocr-labeler-spa-export` runs `core.jobs.handlers.export_cli:main`. Required options are `--data-root`
 and `--project-id`; optional controls include `--project-root`, `--style`, `--component`,
-`--detection-only`, `--recognition-only`, `--classification`, `--page-index` and `-v`. It resolves stored
+`--detection-only`, `--recognition-only`, `--classification`, `--page-index`, `--dataset-split`, and `-v`. It resolves stored
 pages first. It has no required positional project path.
 
-`--classification` changes recognition-label formatting with multiple labels; it does not choose a separate
-classification output directory. Style subfolders or `all` are used by the exporter.
+`--classification` uses multiple labels in each recognition entry. The exporter uses the same
+style subfolders or `all` for those entries.
 `tests/integration/test_export_list_and_cli_store.py::test_cli_export_store_first_non_zero_pages` and
 `tests/unit/core/test_export_cli.py` cover the headless path.
 
@@ -236,11 +238,11 @@ classification output directory. Style subfolders or `all` are used by the expor
 The completed export is also a suite-level handoff to Trainer:
 
 - After a successful export, `core/jobs/handlers/export.py` merge-updates
-  `<data_root>/doctr-export/manifest.json` through
+  `manifest.json` in the selected split's root through
   `pdomain_ops.schemas.doctr_export`. Re-exporting one project preserves the
-  other project entries. Manifest failure is logged and does not turn a
-  successful dataset export into a failed job.
-- During startup, `bootstrap.py` publishes the DocTR export root as the shared
+  other project entries. If the manifest write fails, the job fails and the
+  previous export remains available.
+- During startup, `bootstrap.py` publishes the training split's root as the shared
   path `doctr-export-root`. Publication is best-effort so an unavailable suite
   registry does not prevent the Labeler from starting.
 - The dialog checks whether Trainer is installed. When it is available, the
@@ -278,19 +280,16 @@ Contract coverage lives in `tests/unit/core/test_export_manifest.py`,
 **Decision.** Cancelling a running export sends
 `POST /api/projects/{id}/jobs/{job_id}/cancel`. The SSE stream closes with a
 final `{ type: 'cancelled' }` event. The export dialog returns to idle state
-(spinner hides, Export button re-enables). Partially-written output files are
-deleted by the server.
+(spinner hides, Export button re-enables). The server discards the job's staged
+output and preserves published exports.
 
 Implementation details:
 
 - The `ExportDialog` renders a `Cancel` button while `useJobProgress` reports
   a running job. The button posts to the cancel endpoint and the SSE listener
   handles the terminal `cancelled` event identically to `error` (resets state).
-- Server-side, the `handle_export` handler checks `runner.is_cancelled(job.id)`
-  between page iterations. On cancellation: (1) stop the loop; (2) delete the
-  partially-written output directory (`shutil.rmtree(output_root, ignore_errors=True)`);
-  (3) emit `{ type: 'cancelled' }` and close the SSE stream.
-- The run history row is **not** appended on cancellation.
+- The `handle_export` handler checks for cancellation between pages and before
+  publishing. A cancelled job leaves the saved export and split manifest intact.
 
 Wire in M9. Test in `tests/integration/test_export_cancel.py` and the E2E
 `test_export_dialog.py::test_cancel_mid_export`.

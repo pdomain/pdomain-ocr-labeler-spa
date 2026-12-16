@@ -386,20 +386,19 @@ def save_page_to_store(
 
     from pdomain_ops.pages import ProvenanceNode
 
-    from .label_provenance import commit_stored_review, preview_stored_review
+    from .label_provenance import stored_review_mutation
 
-    stored = preview_stored_review(store=store, page_index=page_index, review=review)
-    agg = store.get_page(page_id)
-    prov_node = ProvenanceNode(
-        id=f"labeler-{datetime.now(UTC).isoformat()}",
-        source="labeler",
-        tool="labeler-spa",
-        timestamp=datetime.now(UTC),
-        extra=_node_extra(stored),
-    )
-    agg.labeler_edited(provenance_node=prov_node, changes=changes)
-    store.save_page(agg)
-    commit_stored_review(store=store, page_index=page_index, kind=kind, review=review)
+    with stored_review_mutation(store=store, page_index=page_index, kind=kind, review=review) as stamp:
+        agg = store.get_page(page_id)
+        prov_node = ProvenanceNode(
+            id=f"labeler-{datetime.now(UTC).isoformat()}",
+            source="labeler",
+            tool="labeler-spa",
+            timestamp=datetime.now(UTC),
+            extra=_node_extra(stamp),
+        )
+        agg.labeler_edited(provenance_node=prov_node, changes=changes)
+        store.save_page(agg)
 
 
 def save_page_content_to_store(
@@ -453,7 +452,7 @@ def save_page_content_to_store(
 
     from pdomain_ops.pages import ProvenanceNode
 
-    from .label_provenance import commit_stored_review, preview_stored_review
+    from .label_provenance import stored_review_mutation
     from .labeler_sidecars import LabelerSidecars, content_dict_with_sidecars
 
     sidecars: LabelerSidecars | None
@@ -465,21 +464,20 @@ def save_page_content_to_store(
         # Accept a PageState-like object with char_*_map attributes.
         sidecars = LabelerSidecars.from_page_state(labeler_sidecars)
 
-    stored = preview_stored_review(store=store, page_index=page_index, review=review)
-    agg = store.get_page(page_id)
-    content = content_dict_with_sidecars(page, sidecars)
-    content_hash = store.blobs.write(json.dumps(content).encode("utf-8"))
-    prov_node = ProvenanceNode(
-        id=f"labeler-{datetime.now(UTC).isoformat()}",
-        source="labeler",
-        tool="labeler-spa",
-        timestamp=datetime.now(UTC),
-        blob_refs=[content_hash],
-        extra=_node_extra(stored),
-    )
-    agg.labeler_edited(provenance_node=prov_node, changes=changes or [])
-    store.save_page(agg)
-    commit_stored_review(store=store, page_index=page_index, kind=kind, review=review)
+    with stored_review_mutation(store=store, page_index=page_index, kind=kind, review=review) as stamp:
+        agg = store.get_page(page_id)
+        content = content_dict_with_sidecars(page, sidecars)
+        content_hash = store.blobs.write(json.dumps(content).encode("utf-8"))
+        prov_node = ProvenanceNode(
+            id=f"labeler-{datetime.now(UTC).isoformat()}",
+            source="labeler",
+            tool="labeler-spa",
+            timestamp=datetime.now(UTC),
+            blob_refs=[content_hash],
+            extra=_node_extra(stamp),
+        )
+        agg.labeler_edited(provenance_node=prov_node, changes=changes or [])
+        store.save_page(agg)
 
     # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-review-
     # next.md "A per-page count journal, written where the page is already

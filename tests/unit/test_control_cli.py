@@ -1,9 +1,20 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import httpx
 import pytest
 
-from pdomain_ocr_labeler_spa.control_cli import ControlClient, ControlError, build_request, parse_options
+from pdomain_ocr_labeler_spa.control_cli import (
+    ControlClient,
+    ControlError,
+    ImageResult,
+    build_request,
+    parse_options,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_route_mapping_and_preparation_key() -> None:
@@ -106,3 +117,97 @@ def test_default_catalog_omits_empty_query() -> None:
     filtered = build_request(parse_options(["catalog", "--query", "Poems"]))
     assert filtered.params is not None
     assert filtered.params["query"] == "Poems"
+
+
+@pytest.mark.parametrize(
+    ("command", "method", "suffix"),
+    [
+        ("review-queue p", "GET", "/p/review-queue"),
+        ("page-kinds p", "GET", "/p/page-kinds"),
+        ("propose-page-kinds p", "POST", "/p/propose-page-kinds"),
+        ("page-kinds-confirm p", "POST", "/p/page-kinds/confirm"),
+        ("page-kind p 1", "POST", "/p/pages/1/page-kind"),
+        ("source-text p 1", "GET", "/p/pages/1/source-text"),
+        ("gt p 1 2 3", "POST", "/p/pages/1/words/2/3/gt"),
+        ("gt-batch p 1", "POST", "/p/pages/1/words/gt-batch"),
+        ("validate p 1 2 3", "POST", "/p/pages/1/words/2/3/validated"),
+        ("validate-batch p 1", "POST", "/p/pages/1/words/validate-batch"),
+        ("glyph p 1 2 3", "POST", "/p/pages/1/words/2/3/glyph-annotations"),
+        ("glyph-bulk p 1", "POST", "/p/pages/1/glyph-bulk-mark"),
+        ("typography-review p 1", "GET", "/p/pages/1/typography/review"),
+        ("typography-worklist p 1", "GET", "/p/pages/1/typography/worklist"),
+        ("typography-text-head p 1 id", "GET", "/p/pages/1/typography/words/id/text-validation"),
+        ("typography-text-validate p 1 id", "POST", "/p/pages/1/typography/words/id/text-validation"),
+        ("typography-batch p 1", "POST", "/p/pages/1/typography/corrections-batch"),
+        ("ocr-all p", "POST", "/p/ocr-all"),
+        ("save-all p", "POST", "/p/save-all"),
+        ("exports p", "GET", "/p/exports"),
+        ("image p 1", "GET", "/p/pages/1/image"),
+        ("crop p 1", "GET", "/p/pages/1/crop"),
+    ],
+)
+def test_workflow_route_mapping(command: str, method: str, suffix: str) -> None:
+    request = build_request(parse_options(command.split()))
+    assert (request.method, request.path) == (method, "/api/projects" + suffix)
+
+
+def test_whole_book_prepare_and_taxonomy_routes() -> None:
+    request = build_request(parse_options(["prepare", "p", "--request-id", "r", "--all-pages"]))
+    assert request.body == {"project_id": "p", "request_id": "r", "page_keys": [], "all_pages": True}
+    with pytest.raises(ControlError, match="either"):
+        _ = build_request(parse_options(["prepare", "p", "--request-id", "r", "--all-pages", "--page", "1"]))
+    assert build_request(parse_options(["typography-contract"])).path == "/api/typography/contract"
+
+
+def test_control_sends_provenance_and_json_file(tmp_path: Path) -> None:
+    payload = tmp_path / "annotations.json"
+    _ = payload.write_text('{"annotations":{}}', encoding="utf-8")
+    options = parse_options(
+        [
+            "glyph",
+            "p",
+            "1",
+            "2",
+            "3",
+            "--json-file",
+            str(payload),
+            "--provenance-tier",
+            "llm_silver",
+            "--actor",
+            "fixture",
+        ]
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-Provenance-Tier"] == "llm_silver"
+        assert request.headers["X-Label-Actor"] == "fixture"
+        assert request.content == b'{"annotations":{}}'
+        return httpx.Response(200, json={"ok": True})
+
+    with httpx.Client(base_url="http://test", transport=httpx.MockTransport(respond)) as http:
+        assert ControlClient(http).execute(options) == {"ok": True}
+
+
+def test_crop_returns_bytes_and_metadata(tmp_path: Path) -> None:
+    options = parse_options(["crop", "p", "1", "--word-id", "id", "--image-format", "png", "--padding", "5"])
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert dict(request.url.params) == {"word_id": "id", "padding": "5", "format": "png"}
+        return httpx.Response(
+            200,
+            content=b"crop",
+            headers={"Content-Type": "image/png", "X-Crop-Box": "1,2,9,14", "X-Image-Size": "8,12"},
+        )
+
+    with httpx.Client(base_url="http://test", transport=httpx.MockTransport(respond)) as http:
+        result = ControlClient(http).execute(options)
+    assert isinstance(result, ImageResult)
+    assert result.json_output(None) == {
+        "data": "Y3JvcA==",
+        "mime_type": "image/png",
+        "crop_box": "1,2,9,14",
+        "image_size": "8,12",
+    }
+    output = tmp_path / "word.png"
+    assert result.json_output(output)["path"] == str(output)
+    assert output.read_bytes() == b"crop"

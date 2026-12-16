@@ -68,6 +68,29 @@ def test_imported_text_validation_does_not_resurrect_across_a_b_a(tmp_path: Path
     assert log.head(first_a).validated is False
 
 
+def test_book_text_validations_keep_independent_page_occurrences(tmp_path: Path) -> None:
+    log = ImportedTextValidationLog(tmp_path, corpus_root=tmp_path, page_scoped=True)
+    first = ImportedTextBinding(
+        bundle_id="a" * 64,
+        page_id="pgdp:alpha:001.png",
+        page_sha256="b" * 64,
+        page_head_sha256="c" * 64,
+        word_id="word-1",
+        text="Exact text",
+        text_sha256=hashlib.sha256(b"Exact text").hexdigest(),
+    )
+    second = first.model_copy(update={"page_id": "pgdp:alpha:002.png", "bundle_id": "d" * 64})
+    saved_first = log.append(first, validated=True, expected_head=log.head(first).head_token)
+    saved_second = log.append(second, validated=True, expected_head=log.head(second).head_token)
+    assert log.head(first) == saved_first
+    assert log.head(second) == saved_second
+
+    replacement = first.model_copy(update={"bundle_id": "e" * 64})
+    assert log.head(replacement).validated is False
+    assert log.head(first).validated is False
+    assert log.head(second) == saved_second
+
+
 def test_imported_text_validation_recovers_truncated_tail_and_rejects_symlink(
     tmp_path: Path,
 ) -> None:

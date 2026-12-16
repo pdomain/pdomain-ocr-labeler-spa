@@ -50,6 +50,7 @@ dependencies = [
     # Index latest on 2026-11-13 is 0.1.0. That release requires numpy>=1.26,
     # which still resolves under book-tools' numpy<2.5 cap.
     "pdomain-pgdp-measure>=0.1.1",
+    "mcp>=1.27,<2",
 ]
 
 [project.optional-dependencies]
@@ -61,6 +62,7 @@ modal = [
 # Console script for the SPA server. See specs/15-deployment-dev.md §2.
 pdomain-ocr-labeler-ui = "pdomain_ocr_labeler_spa.__main__:main"
 pdomain-ocr-labeler-control = "pdomain_ocr_labeler_spa.control_cli:main"
+pdomain-ocr-labeler-mcp = "pdomain_ocr_labeler_spa.mcp_server:main"
 pdomain-ocr-labeler-spa-export = "pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli:main"
 
 [project.urls]

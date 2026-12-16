@@ -494,9 +494,6 @@ async def _run_export(
 
     Returns the count of pages exported.
     """
-    from datetime import UTC, datetime
-    from functools import partial
-
     from ....core.label_provenance import (
         LabelProvenanceLog,
         PageProvenance,
@@ -505,13 +502,12 @@ async def _run_export(
         plan_export,
     )
     from .export import (
-        _DOCTR_EXPORT_DIRNAME,
         _build_task_stats,
         _count_exported_words,
         _export_page_to_output_roots,
-        _write_export_manifest,
-        _write_export_page,
-        export_output_dir,
+        export_dataset_lock,
+        export_dataset_root,
+        stage_export_output,
     )
 
     split = parse_dataset_split(dataset_split)
@@ -595,64 +591,47 @@ async def _run_export(
             resolved_root,
         )
 
-        subfolders = style_filters or ["all"]
-        output_roots = {sf: export_output_dir(data_root, project_id, sf) for sf in subfolders}
-        project_export_root = data_root / _DOCTR_EXPORT_DIRNAME / project_id
-        export_existed = project_export_root.exists()
+        dataset_root = export_dataset_root(data_root, split)
+        async with export_dataset_lock(dataset_root):
+            with stage_export_output(
+                data_root, project_id, dataset_split=split, style_filters=style_filters
+            ) as staged:
+                words_det = 0
+                words_rec = 0
+                for page_num, (ref, image_path, page) in enumerate(gated_pages):
+                    _export_page_to_output_roots(
+                        page,
+                        image_path,
+                        staged.output_roots,
+                        prefix=ref.prefix,
+                        style_filters=style_filters,
+                        component_filter=component_filter,
+                        detection=detection,
+                        recognition=recognition,
+                        classification=classification,
+                    )
+                    det_words, rec_words = _count_exported_words(page, None)
+                    if detection:
+                        words_det += det_words
+                    if recognition:
+                        words_rec += rec_words
+                    log.info("[%d/%d] Staged page %s.", page_num + 1, total_pages, ref.prefix)
+                    await asyncio.sleep(0)
 
-        exported_count = 0
-        words_det = 0
-        words_rec = 0
-        for page_num, (ref, image_path, page) in enumerate(gated_pages):
-            write_page = partial(
-                _export_page_to_output_roots,
-                page,
-                image_path,
-                output_roots,
-                prefix=ref.prefix,
-                style_filters=style_filters,
-                component_filter=component_filter,
-                detection=detection,
-                recognition=recognition,
-                classification=classification,
-            )
-            _write_export_page(
-                project_root=plan_root,
-                page_index=ref.page_index,
-                dataset_split=split,
-                actor=export_plan.actor,
-                write_page=write_page,
-                export_root=project_export_root,
-                export_existed=export_existed,
-            )
+                staged.publish(
+                    project_root=plan_root,
+                    page_indices=[ref.page_index for ref, _image, _page in gated_pages],
+                    plan=export_plan,
+                    task_stats=_build_task_stats(
+                        detection=detection,
+                        recognition=recognition,
+                        classification=classification,
+                        words_detection=words_det,
+                        words_recognition=words_rec,
+                    ),
+                )
 
-            det_words, rec_words = _count_exported_words(page, None)
-            if detection:
-                words_det += det_words
-            if recognition:
-                words_rec += rec_words
-
-            exported_count += 1
-            log.info("[%d/%d] Exported page %s.", page_num + 1, total_pages, ref.prefix)
-            await asyncio.sleep(0)
-
-        if exported_count > 0:
-            _write_export_manifest(
-                export_root=data_root / _DOCTR_EXPORT_DIRNAME,
-                project_id=project_id,
-                exported_at=datetime.now(UTC).isoformat(),
-                page_count=exported_count,
-                task_stats=_build_task_stats(
-                    detection=detection,
-                    recognition=recognition,
-                    classification=classification,
-                    words_detection=words_det,
-                    words_recognition=words_rec,
-                ),
-                provenance=export_plan,
-            )
-
-        return exported_count
+            return total_pages
     finally:
         project_state.clear()
         if store is not None:
@@ -663,6 +642,9 @@ async def _run_export(
 
 def main() -> None:
     """Entry-point for ``pdomain-ocr-labeler-spa-export`` console script."""
+    from ...label_provenance import parse_dataset_split
+    from .export import ExportPublicationError, export_dataset_root
+
     parser = _build_parser()
     args = parser.parse_args()
 
@@ -687,7 +669,7 @@ def main() -> None:
                 dataset_split=args.dataset_split,
             )
         )
-    except (ExportGateError, ValueError) as exc:
+    except (ExportPublicationError, ValueError) as exc:
         log.error("Export blocked: %s", exc)
         sys.exit(1)
 
@@ -695,7 +677,8 @@ def main() -> None:
         log.warning("No pages were exported.")
         sys.exit(1)
 
-    print(f"Exported {count} page(s) to {args.data_root}/doctr-export/{args.project_id}/.")
+    root = export_dataset_root(args.data_root, parse_dataset_split(args.dataset_split))
+    print(f"Exported {count} page(s) to {root / args.project_id}/.")
 
 
 __all__ = ["ExportGateError", "_run_export", "main"]

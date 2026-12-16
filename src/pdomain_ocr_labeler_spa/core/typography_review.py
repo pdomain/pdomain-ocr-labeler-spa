@@ -144,8 +144,11 @@ class ImportedTextValidationLog:
     _NAME: ClassVar[str] = "imported-text-validations.jsonl"
     _RECOVERY_NAME: ClassVar[str] = "imported-text-validations.recovery.jsonl"
 
-    def __init__(self, project_root: Path, *, corpus_root: Path | None = None) -> None:
+    def __init__(
+        self, project_root: Path, *, corpus_root: Path | None = None, page_scoped: bool = False
+    ) -> None:
         self._files = TypographyCorrectionLog(project_root, corpus_root=corpus_root)
+        self._page_scoped = page_scoped
         self.path = self._files.path.with_name(self._NAME)
 
     @staticmethod
@@ -359,12 +362,21 @@ class ImportedTextValidationLog:
         TypographyCorrectionLog._write_all(descriptor, payload)
 
     def _activate(self, rows: list[dict[str, object]], binding: ImportedTextBinding) -> tuple[str, bool]:
-        last = next((row for row in reversed(rows) if row.get("kind") == "activation"), None)
         page_key = list(self._page_key(binding))
-        if last is not None and last.get("page_key") == page_key:
-            occurrence = last.get("occurrence_id")
-            if isinstance(occurrence, str):
+        for row in reversed(rows):
+            if row.get("kind") != "activation":
+                continue
+            previous_key = row.get("page_key")
+            if self._page_scoped and (
+                not isinstance(previous_key, list)
+                or len(previous_key) != 4
+                or previous_key[1] != binding.page_id
+            ):
+                continue
+            occurrence = row.get("occurrence_id")
+            if previous_key == page_key and isinstance(occurrence, str):
                 return occurrence, False
+            break
         occurrence_id = str(uuid4())
         rows.append({"kind": "activation", "occurrence_id": occurrence_id, "page_key": page_key})
         return occurrence_id, True

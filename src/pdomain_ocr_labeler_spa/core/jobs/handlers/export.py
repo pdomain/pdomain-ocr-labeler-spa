@@ -66,22 +66,26 @@ its ``word_labels`` list.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
 from pdomain_book_contracts.layout.text_hints import LayoutStructure
 from pdomain_book_tools.geometry.bounding_box import BoundingBox
 from pdomain_book_tools.ocr.page import Page
 from pdomain_book_tools.ocr.word import Word
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from ...label_provenance import (
     DatasetSplit,
@@ -101,6 +105,8 @@ from ...regions.block_adapter import confirmed_regions_from_page
 from ...regions.layout_structure import refresh_structure_signatures
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Iterator, Sequence
+
     from ..runner import Job, JobRunner
 
 log = logging.getLogger(__name__)
@@ -515,39 +521,6 @@ def _page_provenance_for_export(
     return PageProvenance(page_index=page_index, actor=None, provenance_tier=None, eval_role=None)
 
 
-def _drop_export_tree_if_created(root: Path, *, existed: bool) -> None:
-    """Remove an export directory this run created. Leave an older one in place."""
-    if existed or not root.exists():
-        return
-    shutil.rmtree(root, ignore_errors=True)
-
-
-def _write_export_page(
-    *,
-    project_root: Path | None,
-    page_index: int,
-    dataset_split: DatasetSplit,
-    actor: str,
-    write_page: Callable[[], None],
-    export_root: Path,
-    export_existed: bool,
-) -> None:
-    """Write one page under the live log, and seal only that page when the split is eval."""
-    if project_root is None:
-        write_page()
-        return
-    try:
-        LabelProvenanceLog(project_root).commit_export_page(
-            page_index=page_index,
-            split=dataset_split,
-            actor=actor,
-            write_page=write_page,
-        )
-    except ProvenanceIsolationError:
-        _drop_export_tree_if_created(export_root, existed=export_existed)
-        raise
-
-
 def _export_project_root(project_state: object, project_id: str, store: object) -> Path | None:
     loaded = getattr(project_state, "loaded_project", None)
     if loaded is not None and getattr(loaded, "project_id", None) == project_id:
@@ -611,6 +584,15 @@ def stamp_frozen_provenance(snapshot: dict[str, object], page: PageProvenance) -
     snapshot["eval_role"] = page.eval_role
 
 
+def _merge_manifest_provenance(plan: ExportPlan, existing_pages: object) -> ExportPlan:
+    if existing_pages is None:
+        return plan
+    prior = TypeAdapter(list[PageProvenance]).validate_python(existing_pages)
+    pages = {page.page_index: page for page in prior}
+    pages.update((page.page_index, page) for page in plan.pages)
+    return plan_export(tuple(pages.values()), plan.dataset_split)
+
+
 def _write_export_manifest(
     export_root: Path,
     project_id: str,
@@ -651,8 +633,8 @@ def _write_export_manifest(
             }
         }
 
-    Merge semantics: re-exporting a project replaces that project's entry;
-    other projects are preserved.  ``generated_at`` is refreshed on every write.
+    Task counts describe the latest job. Page provenance covers the retained
+    artifacts across jobs for the same project and dataset split.
     """
     try:
         from datetime import UTC, datetime
@@ -709,7 +691,8 @@ def _write_export_manifest(
         projects = written.get("projects")
         entry = projects.get(project_id) if isinstance(projects, dict) else None
         if provenance is not None and isinstance(entry, dict):
-            entry.update(provenance.manifest_fields())
+            merged = _merge_manifest_provenance(provenance, entry.get("pages"))
+            entry.update(merged.manifest_fields())
         write_json_atomic(export_root / "manifest.json", written)
         log.debug("manifest updated: %s/manifest.json (project=%s)", export_root, project_id)
         return True
@@ -725,8 +708,31 @@ def _write_export_manifest(
 _DOCTR_EXPORT_DIRNAME = "doctr-export"
 
 
-def export_output_dir(data_root: Path, project_id: str, subfolder: str) -> Path:
-    """``<data_root>/doctr-export/<project_id>/<subfolder>/``.
+def export_dataset_root(data_root: Path, dataset_split: DatasetSplit) -> Path:
+    if dataset_split == "train":
+        return data_root / _DOCTR_EXPORT_DIRNAME
+    return data_root / f"{_DOCTR_EXPORT_DIRNAME}-{dataset_split}"
+
+
+def guard_legacy_eval_output(data_root: Path, project_id: str) -> None:
+    """Refuse to append to a detected legacy export that may mix splits."""
+    train_root = export_dataset_root(data_root, "train")
+    if not (train_root / project_id).exists():
+        return
+    manifest = _read_manifest_object(train_root)
+    projects = manifest.get("projects") if manifest is not None else None
+    prior = projects.get(project_id) if isinstance(projects, dict) else None
+    if isinstance(prior, dict) and prior.get("dataset_split") in ("validation", "test"):
+        raise ProvenanceIsolationError(
+            f"legacy eval artifacts exist in the training export root for {project_id}; "
+            "use a clean export root and rebuild each split"
+        )
+
+
+def export_output_dir(
+    data_root: Path, project_id: str, subfolder: str, *, dataset_split: DatasetSplit = "train"
+) -> Path:
+    """Resolve a style directory within its dataset split and project.
 
     Raises ``ValueError`` if the resolved path is not strictly under the
     project export root.  This is a defence-in-depth guard; the API layer
@@ -739,10 +745,16 @@ def export_output_dir(data_root: Path, project_id: str, subfolder: str) -> Path:
 
     Spec: ``docs/specs/2026-05-24-F-001-export-path-traversal.md``.
     """
-    export_root = (data_root / _DOCTR_EXPORT_DIRNAME / project_id).resolve()
-    candidate = (data_root / _DOCTR_EXPORT_DIRNAME / project_id / subfolder).resolve()
-    # Accept paths that are strict descendants of export_root OR equal to it.
-    if not str(candidate).startswith(str(export_root) + "/") and candidate != export_root:
+    dataset_root = export_dataset_root(data_root, dataset_split).resolve()
+    for split in ("train", "validation", "test"):
+        if split == dataset_split:
+            continue
+        other = export_dataset_root(data_root, split).resolve()
+        if dataset_root.is_relative_to(other) or other.is_relative_to(dataset_root):
+            raise ProvenanceIsolationError("DocTR export roots for different dataset splits overlap")
+    export_root = (dataset_root / project_id).resolve()
+    candidate = (dataset_root / project_id / subfolder).resolve()
+    if not export_root.is_relative_to(dataset_root) or not candidate.is_relative_to(export_root):
         raise ValueError(
             f"Export subfolder {subfolder!r} resolves outside the project"
             f" export root: {candidate} is not under {export_root}"
@@ -1327,21 +1339,161 @@ def _resolve_export_sources(
     return pages_to_export, store
 
 
+@asynccontextmanager
+async def export_dataset_lock(dataset_root: Path) -> AsyncIterator[None]:
+    dataset_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(dataset_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                await asyncio.sleep(0.05)
+            else:
+                break
+        yield
+    finally:
+        os.close(fd)
+
+
+class ExportPublicationError(RuntimeError):
+    """The staged dataset could not be published with its provenance."""
+
+
+def _publish_staged_export(staged: Path, published: Path, *, write_manifest: Callable[[], bool]) -> None:
+    backup = staged.parent.with_name(staged.parent.name + "-previous")
+    ready = staged.exists()
+    replaced = ready and published.exists()
+    if replaced:
+        _ = published.rename(backup)
+    moved = False
+    try:
+        if ready:
+            _ = staged.rename(published)
+            moved = True
+        if not write_manifest():
+            raise ExportPublicationError("could not write DocTR export manifest")
+    except (OSError, RuntimeError):
+        if moved:
+            _ = published.rename(staged)
+        if replaced:
+            _ = backup.rename(published)
+        raise
+    if replaced:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+@dataclass(frozen=True)
+class StagedExport:
+    dataset_root: Path
+    project_id: str
+    published_root: Path
+    staged_root: Path
+    output_roots: dict[str, Path]
+
+    def publish(
+        self,
+        *,
+        project_root: Path | None,
+        page_indices: Sequence[int],
+        plan: ExportPlan,
+        task_stats: list[Any],
+    ) -> None:
+        from datetime import UTC, datetime
+
+        def write_dataset(live_plan: ExportPlan) -> None:
+            write_manifest = partial(
+                _write_export_manifest,
+                export_root=self.dataset_root,
+                project_id=self.project_id,
+                exported_at=datetime.now(UTC).isoformat(),
+                page_count=len(page_indices),
+                task_stats=task_stats,
+                provenance=live_plan,
+            )
+            _publish_staged_export(self.staged_root, self.published_root, write_manifest=write_manifest)
+
+        if project_root is None:
+            write_dataset(plan)
+        else:
+            LabelProvenanceLog(project_root).commit_export_pages(
+                page_indices, split=plan.dataset_split, actor=plan.actor, publish=write_dataset
+            )
+
+
+@contextmanager
+def stage_export_output(
+    data_root: Path,
+    project_id: str,
+    *,
+    dataset_split: DatasetSplit,
+    style_filters: list[str],
+) -> Iterator[StagedExport]:
+    guard_legacy_eval_output(data_root, project_id)
+    dataset_root = export_dataset_root(data_root, dataset_split)
+    published_root = (dataset_root / project_id).resolve()
+    subfolders = {
+        style: export_output_dir(data_root, project_id, style, dataset_split=dataset_split).relative_to(
+            published_root
+        )
+        for style in style_filters or ["all"]
+    }
+    with TemporaryDirectory(prefix=".doctr-export-", dir=dataset_root.resolve().parent) as directory:
+        staged_root = Path(directory) / "project"
+        if published_root.is_dir():
+            _ = shutil.copytree(published_root, staged_root)
+        yield StagedExport(
+            dataset_root=dataset_root,
+            project_id=project_id,
+            published_root=published_root,
+            staged_root=staged_root,
+            output_roots={style: staged_root / folder for style, folder in subfolders.items()},
+        )
+
+
+async def _report_export_cancellation(
+    runner: JobRunner, job: Job, *, staged_count: int, total_pages: int
+) -> None:
+    message = f"Cancelled after staging {staged_count} of {total_pages} page(s); export unchanged"
+    notification_queue = runner.context.get("notification_queue")
+    if isinstance(notification_queue, NotificationQueue):
+        notification_queue.queue(NotificationKind.INFO, f"Export {message.lower()}")
+    await runner.update_progress(job.job_id, current=staged_count, total=total_pages, message=message)
+
+
 async def handle_export(runner: JobRunner, job: Job) -> None:
-    """Async export handler — registered as ``_HANDLERS["export"]``.
+    """Stage a DocTR export until it can be published without a cancellation."""
+    settings = runner.context.get("settings")
+    if settings is None:
+        raise RuntimeError("export handler: settings not in runner.context")
+    data_root = Path(settings.data_root)
+    regions_only = job.payload.get("regions_only") is True
+    split = parse_dataset_split(None if regions_only else job.payload.get("dataset_split"))
+    dataset_root = export_dataset_root(data_root, split)
+    async with export_dataset_lock(dataset_root):
+        if regions_only:
+            from .region_export import handle_region_export
 
-    Reads ``job.payload`` for export parameters, iterates labeled pages,
-    calls ``_export_page`` per page, emits SSE progress events.  On
-    cancellation, ``shutil.rmtree``s partial output and returns early.
+            await handle_region_export(runner, job)
+            return
+        with stage_export_output(
+            data_root,
+            job.project_id or "",
+            dataset_split=split,
+            style_filters=job.payload.get("style_filters") or [],
+        ) as staged:
+            await _stage_doctr_export(runner, job, data_root=data_root, dataset_split=split, staged=staged)
 
-    Spec: ``docs/specs/2026-05-12-export-design.md §Export flow``.
-    """
+
+async def _stage_doctr_export(
+    runner: JobRunner,
+    job: Job,
+    *,
+    data_root: Path,
+    dataset_split: DatasetSplit,
+    staged: StagedExport,
+) -> None:
     payload = job.payload
-    if payload.get("regions_only") is True:
-        from .region_export import handle_region_export
-
-        await handle_region_export(runner, job)
-        return
     project_id = job.project_id or ""
     scope = payload.get("scope", "all_validated")
     style_filters: list[str] = payload.get("style_filters") or []
@@ -1354,12 +1506,6 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
 
     detection = not recognition_only
     recognition = not detection_only
-
-    settings = runner.context.get("settings")
-    if settings is None:
-        raise RuntimeError("export handler: settings not in runner.context")
-
-    data_root: Path = Path(settings.data_root)
 
     # --- resolve pages to export (store-first, P1.2) ---
     # The runner context's page_store belongs to the *loaded* project; only
@@ -1375,7 +1521,6 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         project_state=runner.context.get("project_state"),
     )
 
-    dataset_split = parse_dataset_split(payload.get("dataset_split"))
     project_root = _export_project_root(runner.context.get("project_state"), project_id, store)
     payload_root = payload.get("provenance_project_root")
     if project_root is None and isinstance(payload_root, str) and payload_root:
@@ -1393,15 +1538,8 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
 
     total_pages = len(pages_to_export)
 
-    # --- determine output roots (one per style filter, or "all") ---
-    subfolders = style_filters or ["all"]
-
-    output_roots = {sf: export_output_dir(data_root, project_id, sf) for sf in subfolders}
-    project_export_root = data_root / _DOCTR_EXPORT_DIRNAME / project_id
-    export_existed = project_export_root.exists()
-
     # --- iterate pages ---
-    exported_count = 0
+    exported_page_indices: list[int] = []
     skipped_count = 0
     words_exported_detection = 0
     words_exported_recognition = 0
@@ -1409,21 +1547,8 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
     for page_num, (ref, image_path, frozen_page) in enumerate(pages_to_export):
         # Cooperative cancel check — shared helper, see JobRunner.is_cancelled.
         if runner.is_cancelled(job.job_id):
-            # rmtree partial output for all subfolders.
-            project_export_root = data_root / _DOCTR_EXPORT_DIRNAME / project_id
-            if project_export_root.exists():
-                shutil.rmtree(project_export_root, ignore_errors=True)
-            cancel_message = (
-                f"Cancelled after exporting {exported_count} of {total_pages} page(s); partial output removed"
-            )
-            notification_queue = runner.context.get("notification_queue")
-            if isinstance(notification_queue, NotificationQueue):
-                notification_queue.queue(NotificationKind.INFO, f"Export {cancel_message.lower()}")
-            await runner.update_progress(
-                job.job_id,
-                current=exported_count,
-                total=total_pages,
-                message=cancel_message,
+            await _report_export_cancellation(
+                runner, job, staged_count=len(exported_page_indices), total_pages=total_pages
             )
             return
 
@@ -1444,26 +1569,16 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         # Restore word boxes before each folder. The first successful export
         # swaps them to ground-truth boxes, and region signatures must stay
         # the boxes the page had before that swap.
-        write_page = partial(
-            _export_page_to_output_roots,
+        _export_page_to_output_roots(
             page,
             image_path,
-            output_roots,
+            staged.output_roots,
             prefix=ref.prefix,
             style_filters=style_filters,
             component_filter=component_filter,
             detection=detection,
             recognition=recognition,
             classification=include_classification,
-        )
-        _write_export_page(
-            project_root=project_root,
-            page_index=ref.page_index,
-            dataset_split=dataset_split,
-            actor=export_plan.actor,
-            write_page=write_page,
-            export_root=project_export_root,
-            export_existed=export_existed,
         )
 
         # Count each page ONCE (not once per subfolder) — use None filter so
@@ -1475,7 +1590,7 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         if recognition:
             words_exported_recognition += rec_words
 
-        exported_count += 1
+        exported_page_indices.append(ref.page_index)
 
         await runner.update_progress(
             job.job_id,
@@ -1486,6 +1601,7 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         # Yield control so SSE events and cancel checks can propagate.
         await asyncio.sleep(0)
 
+    exported_count = len(exported_page_indices)
     log.info(
         "export complete: project=%s pages_exported=%d skipped=%d total=%d "
         "words_detection=%d words_recognition=%d pages_skipped_not_validated=%d",
@@ -1520,17 +1636,17 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
         },
     )
 
-    # --- Track C: write / update the export manifest ---
-    # Runs after the terminal SSE event so a manifest failure never
-    # prevents the "complete" event from reaching the frontend.
-    from datetime import UTC
-    from datetime import datetime as _dt
+    if runner.is_cancelled(job.job_id):
+        await _report_export_cancellation(runner, job, staged_count=exported_count, total_pages=total_pages)
+        return
 
-    _write_export_manifest(
-        export_root=data_root / _DOCTR_EXPORT_DIRNAME,
-        project_id=project_id,
-        exported_at=_dt.now(UTC).isoformat(),
-        page_count=exported_count,
+    if not exported_count:
+        return
+
+    staged.publish(
+        project_root=project_root,
+        page_indices=exported_page_indices,
+        plan=export_plan,
         task_stats=_build_task_stats(
             detection=detection,
             recognition=recognition,
@@ -1538,17 +1654,21 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
             words_detection=words_exported_detection,
             words_recognition=words_exported_recognition,
         ),
-        provenance=export_plan,
     )
 
 
 __all__ = [
     "SAFE_EXPORT_LABEL_RE",
     "ExportPageRef",
+    "ExportPublicationError",
     "WordFilter",
+    "export_dataset_lock",
+    "export_dataset_root",
     "export_output_dir",
+    "guard_legacy_eval_output",
     "handle_export",
     "load_export_page",
     "resolve_export_page_refs",
+    "stage_export_output",
     "validate_export_label",
 ]
