@@ -8,7 +8,7 @@ last_verified: 2026-12-16
 
 # LLM-driven OCR book labeling plan
 
-This plan closes the seven gaps that block an automated language model from pulling a book, labeling its pages, and exporting a training-ready DocTR dataset. Work is split into seven requirements (`REQ-1` through `REQ-7`). Authorized engineering items can start immediately; five policy choices stay blocked on owner approval before live training ingestion or paid model runs begin.
+This plan closes the seven gaps that block an automated language model from pulling a book, labeling its pages, and exporting a training-ready DocTR dataset. Work is split into seven requirements (`REQ-1` through `REQ-7`). Owner policy decisions (`b-20261216-0405-20d4` and `b-20261216-0407-3e5d`) are resolved, and `REQ-1`, `REQ-3`, and `REQ-5` are complete.
 
 ## Agent Index
 
@@ -21,20 +21,20 @@ This plan closes the seven gaps that block an automated language model from pull
 
 ## Goal
 
-Enable an automated workflow that prepares a book, runs OCR across all pages, and inspects visual crops. It must submit batch ground-truth and typography labels, then export DocTR datasets without contaminating human-gold evaluation splits.
+Enable an automated workflow that prepares a book, runs OCR across all pages, and inspects visual crops. It must submit batch ground-truth, full nine-label inline typography, and glyph labels, then export DocTR datasets as train-only `llm_silver` data without contaminating human-gold evaluation splits.
 
-Today's FastAPI service exposes more than ninety typed routes, a control CLI (`pdomain-ocr-labeler-control`), and an offline DocTR exporter (`pdomain-ocr-labeler-spa-export`). However, end-to-end automated labeling fails on six concrete gaps:
+Today's FastAPI service exposes more than ninety typed routes, a control CLI (`pdomain-ocr-labeler-control`), and an offline DocTR exporter (`pdomain-ocr-labeler-spa-export`). Automated labeling originally failed on six concrete gaps (gaps 1, 2, 3, and 6 are now closed by `REQ-1`, `REQ-3`, and `REQ-5`):
 
-1. Prepared PGDP books (`book-labeling-manifest.json`) cannot export DocTR datasets. Both `src/pdomain_ocr_labeler_spa/api/export.py` (line 245) and `src/pdomain_ocr_labeler_spa/core/jobs/handlers/export.py` (line 1067) reject `has_book_labeling_session` with HTTP 422.
-2. No image crop endpoint exists. `GET .../pages/{idx}/image` serves only full-page JPEGs, leaving vision models without word, line, region, or bounding-box crops.
-3. Per-word round trips multiply API overhead. General export requires complete nine-label typography review (`src/pdomain_ocr_labeler_spa/api/export.py`, lines 297–305), yet typography only accepts per-word reads and writes (600+ requests per page). There is no batch ground-truth edit route, no batch typography route, and no book-wide OCR job. In addition, `export_cli.py` skips the typography gate that `api/export.py` enforces.
-4. No provenance tier separates human labels from model labels across word edits, regions, page kinds, glyph annotations, or `doctr-export/manifest.json`. Mixing both risks leaking model labels into human-gold validation and test splits (see [Repository boundaries](../architecture/30-repository-boundaries.md)).
-5. The control CLI omits review-queue, page-kind, word ground-truth, validation, typography, glyph, image/crop, and save-all commands. No MCP server exists.
-6. Prepared PGDP requests cap `page_keys` at 100 per call (`src/pdomain_ocr_labeler_spa/api/pgdp.py`, line 22), and `PATCH .../source-alignment/groups/{id}` stores alignment annotations without applying ground-truth text to words.
+1. **Closed (`REQ-1`):** Prepared PGDP books (`book-labeling-manifest.json`) previously failed DocTR export with HTTP 422 in `src/pdomain_ocr_labeler_spa/api/export.py` and `src/pdomain_ocr_labeler_spa/core/jobs/handlers/export.py`. Export now freezes verified sealed page leases into `BlobStore` under full nine-label typography gating.
+2. **Closed (`REQ-3`):** No image crop endpoint existed. `GET .../pages/{idx}/crop` now serves word, line, region, and bounding-box crops with clamped padding and width scaling.
+3. **Closed (`REQ-3`, `REQ-5`):** Per-word round trips previously multiplied API overhead, and `export_cli.py` skipped the typography gate enforced by `api/export.py`. Batch ground-truth (`words/gt-batch`), batch typography (`typography/corrections-batch`), and book-wide OCR (`ocr-all`) are shipped, and `export_cli.py` now enforces full parity with `api/export.py` gates.
+4. **Open (`REQ-2`):** No provenance tier yet separates human labels (`human_gold`) from model labels (`llm_silver` / `mixed`) across word edits, regions, page kinds, glyph annotations, or `doctr-export/manifest.json` (see [Repository boundaries](../architecture/30-repository-boundaries.md)).
+5. **Open (`REQ-4`):** The control CLI omits review-queue, page-kind, word ground-truth, validation, typography, glyph, image/crop, and save-all commands. No MCP server exists yet.
+6. **Closed (`REQ-5`, SPA side):** Prepared PGDP requests previously capped `page_keys` at 100 per call in `src/pdomain_ocr_labeler_spa/api/pgdp.py`. `POST /api/pgdp/prepare` now accepts up to 10,000 `page_keys` per request plus `all_pages=true` catalog pagination.
 
 ## Architecture
 
-The labeler SPA remains the single domain owner for page state, journals, and dataset export. External clients — the expanded control CLI, a thin stdio MCP server, and any LLM orchestrator — call the typed FastAPI HTTP API. They never duplicate domain logic or read internal store files directly.
+The labeler SPA remains the single domain owner for page state, journals, and dataset export. External clients — the expanded control CLI, a thin stdio MCP server, and the subscription-driven agent skill/workflow — call the typed FastAPI HTTP API. They never duplicate domain logic or read internal store files directly.
 
 ```
 Book source (PGDP / local images)
@@ -44,13 +44,13 @@ FastAPI HTTP API (pdomain-ocr-labeler-spa)
   ├── Book jobs: POST .../ocr-all, propose-page-kinds, propose-regions, export
   ├── Visual inspection: GET .../pages/{idx}/crop (word / line / region / bbox + padding)
   ├── Batch writes: POST .../words/gt-batch, POST .../typography/corrections-batch
-  └── Provenance: actor + provenance_tier on writes and DoctrExportManifest
+  └── Provenance: actor + provenance_tier (human_gold / llm_silver / mixed) on writes and DoctrExportManifest
         ▲
         │ HTTP + OpenAPI contract
 Thin clients (no duplicated domain logic)
   ├── pdomain-ocr-labeler-control (CLI)
   ├── pdomain-ocr-labeler-mcp (stdio MCP wrapper)
-  └── Tiered LLM orchestrator (pre-filter -> Haiku -> Sonnet -> quarantine)
+  └── Subscription-driven agent skill / workflow (zero direct API spend)
 ```
 
 ## Tech Stack
@@ -63,46 +63,47 @@ Thin clients (no duplicated domain logic)
 ## Global Constraints
 
 - **No duplicated domain logic:** CLI and MCP wrappers must call the FastAPI HTTP API. They must never bypass locks, page stores, or typography journals.
-- **No contamination of human-gold splits:** Model-authored labels must carry explicit machine provenance (`llm_silver` or `mixed`) before any automated dataset enters training or evaluation pipelines.
-- **Preserve Linux verified-lease guarantees:** Book-labeling sessions read immutable source pages through verified sealed page leases (`leased_labeling_page` and `bind_page_labeling_lease`).
+- **No contamination of human-gold splits (`b-20261216-0405-20d4`):** LLM-produced labels use train-only `llm_silver` provenance across review writes and `DoctrExportManifest`, keeping human-gold validation and test sets isolated.
+- **Full nine-label typography and glyph review (`b-20261216-0405-20d4`):** First-pass LLM labeling covers full nine-label inline typography and glyph review with no typography export gate bypass.
+- **Subscription-driven execution (`b-20261216-0407-3e5d`):** Automated labeling runs through subscription agents driving MCP/CLI with zero direct Anthropic API spend rather than paid API keys.
+- **Preserve Linux verified-lease guarantees:** Book-labeling sessions read immutable source pages through verified sealed page leases (`leased_labeling_page` and `bind_page_labeling_lease`) and freeze verified bytes into `BlobStore` before export.
 - **Keep sibling boundaries intact:** Shared contract enums and manifest schemas belong in `pdomain-book-contracts` and `pdomain-ops`; source ingestion belongs in `pdomain-source-data`; training loops belong in `pdomain-ocr-training` (see [Repository boundaries](../architecture/30-repository-boundaries.md)).
-- **Respect owner policy gates:** Do not enable live paid LLM spend or push model labels into training pipelines until the owner settles the five open policy decisions below.
 
 ## Complexity budget
 
 | item | budget | planned | over by | reason |
 | --- | --- | --- | --- | --- |
-| new modules or packages | 2 | 1 | 0 | Single `ocr_all` job handler module for REQ-3; other routes extend existing routers |
-| new external services or daemons | 0 | 0 | 0 | Runs in-process inside the existing FastAPI service and asyncio `JobRunner` |
-| new protocols or wire formats | 0 | 0 | 0 | Uses existing JSON/OpenAPI schemas, JPEG/PNG image responses, and v1 typography journal envelopes |
-| new abstraction layers or wrappers around a framework | 0 | 0 | 0 | Reuses `LabelerPageStore`, `TypographyCorrectionLog`, `leased_labeling_page`, and Pillow directly |
-| new lines | 1500 | 900 | 0 | Bounded implementation and comprehensive pytest coverage for REQ-3 across existing modules |
+| new modules or packages | 2 | 1 | 0 | Single `ocr_all` job handler module for REQ-3; REQ-1 and REQ-5 extend existing routers and handlers |
+| new external services or daemons | 0 | 0 | 0 | Runs in-process inside the existing FastAPI service, asyncio `JobRunner`, and offline CLI |
+| new protocols or wire formats | 0 | 0 | 0 | Uses existing JSON/OpenAPI schemas, JPEG/PNG image responses, `BlobStore` snapshots, and v1 typography journal envelopes |
+| new abstraction layers or wrappers around a framework | 0 | 0 | 0 | Reuses `LabelerPageStore`, `BlobStore`, `TypographyCorrectionLog`, `leased_labeling_page`, `typography_page_review`, and Pillow directly |
+| new lines | 1800 | 1400 | 0 | Bounded implementation and comprehensive pytest coverage for REQ-1, REQ-3, and REQ-5 across existing modules |
 
 ## Library search
 
-not needed: REQ-3 introduces no new third-party dependencies — image cropping reuses Pillow (`PIL.Image`), coordinate conversion reuses `core/regions/coordinates.py`, and typography validation reuses `pdomain_book_tools.typography` and `core/typography_review.py`. Future requirements (`REQ-4` MCP transport and `REQ-6` LLM client) will perform dedicated library evaluation before adding dependencies.
+not needed: REQ-1, REQ-3, and REQ-5 introduce no new third-party dependencies — image cropping reuses Pillow (`PIL.Image`), coordinate conversion reuses `core/regions/coordinates.py`, typography validation reuses `pdomain_book_tools.typography` and `core/typography_review.py`, and frozen export snapshots reuse `pdomain_ops.blob_store.BlobStore`. Future requirements (`REQ-4` MCP transport) will evaluate dependencies before adding any.
 
 ## Requirement Backlog (REQ-1 to REQ-7)
 
 | ID | Priority | Owning Repo(s) | Scope | Authorization | Status |
 | --- | --- | --- | --- | --- | --- |
-| `REQ-1` | P0 | `pdomain-ocr-labeler-spa` | Unblock DocTR export for `book-labeling-manifest.json` via verified sealed page leases frozen into `BlobStore`. | Authorized | Planned |
-| `REQ-2` | P0 | `pdomain-ocr-labeler-spa`, `pdomain-ops`, `pdomain-book-contracts` | Add `actor` and `provenance_tier` (`human_gold`, `llm_silver`, `mixed`) across review writes and `DoctrExportManifest`. | Policy-gated (Decision 1) | Planned |
+| `REQ-1` | P0 | `pdomain-ocr-labeler-spa` | Unblock DocTR export for `book-labeling-manifest.json` via verified sealed page leases frozen into `BlobStore`. | Authorized | Done |
+| `REQ-2` | P0 | `pdomain-ocr-labeler-spa`, `pdomain-ops`, `pdomain-book-contracts` | Add `actor` and `provenance_tier` (`human_gold`, `llm_silver`, `mixed`) across review writes and `DoctrExportManifest` for train-only `llm_silver` isolation. | Authorized (`b-20261216-0405-20d4`) | Planned |
 | `REQ-3` | P0 | `pdomain-ocr-labeler-spa` | Add `GET .../pages/{idx}/crop`, `POST .../words/gt-batch`, `POST .../typography/corrections-batch`, and `POST .../ocr-all` book job. | Authorized | Done |
 | `REQ-4` | P1 | `pdomain-ocr-labeler-spa` | Expand `pdomain-ocr-labeler-control` to full workflow coverage and ship a thin `pdomain-ocr-labeler-mcp` stdio server over the HTTP API. | Authorized | Planned |
-| `REQ-5` | P1 | `pdomain-ocr-labeler-spa`, `pdomain-source-data` | Remove the 100-page `POST /api/pgdp/prepare` cap for whole books and align `export_cli.py` gates with `api/export.py`. | Authorized | Planned |
-| `REQ-6` | P1 | Orchestrator (placement TBD) | Build a tiered LLM runner: deterministic pre-filter, Haiku bulk pass, Sonnet escalation, quarantine on low confidence, resumable checkpoints, and USD/token caps. | Policy-gated (Decisions 2, 3, 5) | Planned |
-| `REQ-7` | P1 | `pdomain-ocr-labeler-spa` | Part 1: zero-spend mock-LLM CI end-to-end proof. Part 2: 20–50 page live pilot against human-gold pages measuring CER/WER, typography F1, region IoU, and cost per page. | Part 1 authorized; Part 2 policy-gated (Decisions 3, 4) | Planned |
+| `REQ-5` | P1 | `pdomain-ocr-labeler-spa`, `pdomain-source-data` | Lift the 100-page `POST /api/pgdp/prepare` cap for whole books (`page_keys` up to 10,000 + `all_pages=true`) and align `export_cli.py` gates with `api/export.py`. | Authorized | Done |
+| `REQ-6` | P1 | `pdomain-ocr-labeler-spa` / agent skill | Build a subscription-driven agent skill and workflow over MCP/CLI (zero paid API spend) covering text, full 9-label inline typography, and glyph review with deterministic pre-filtering and checkpoints. | Authorized (`b-20261216-0407-3e5d`) | Planned |
+| `REQ-7` | P1 | `pdomain-ocr-labeler-spa` | Part 1: zero-spend mock-LLM CI end-to-end proof. Part 2: subscription-driven pilot against human-gold pages measuring CER/WER, typography F1, and region IoU. | Authorized (`b-20261216-0407-3e5d`) | Planned |
 
-### REQ-1: Unblock DocTR export for prepared books
+### REQ-1: Unblock DocTR export for prepared books (Done)
 
-Allow `api/export.py` and `core/jobs/handlers/export.py` to export DocTR detection and recognition datasets from `book-labeling-manifest.json` sessions. Freeze verified sealed page image bytes into `BlobStore` using per-page leases rather than reading mutable source paths directly.
+`api/export.py` and `core/jobs/handlers/export.py` now export DocTR detection and recognition datasets from `book-labeling-manifest.json` sessions. For each selected page, `start_export` acquires a verified sealed page lease (`leased_labeling_page`), enforces text validation and full nine-label `typography_page_review` completeness under that lease, verifies `image_sha256` against the bundle pin, and freezes the page content and sealed image bytes into content-addressed `BlobStore` snapshots. `handle_export` rejects book-session jobs that lack frozen snapshots so mutable source paths are never read directly.
 
 ### REQ-2: Separate human-gold and LLM-silver provenance
 
-Record `actor` and `provenance_tier` (`human_gold`, `llm_silver`, `mixed`) on word, region, page-kind, glyph, and typography writes, and surface the page and dataset provenance tier in `DoctrExportManifest`. Downstream evaluation splits can then refuse non-gold data deterministically.
+Record `actor` and `provenance_tier` (`human_gold`, `llm_silver`, `mixed`) on word, region, page-kind, glyph, and typography writes, and surface the page and dataset provenance tier in `DoctrExportManifest`. Per `b-20261216-0405-20d4`, LLM-produced labels use train-only `llm_silver` provenance so downstream evaluation splits refuse non-gold data deterministically.
 
-### REQ-3: Visual crop, batch writes, and book-wide OCR
+### REQ-3: Visual crop, batch writes, and book-wide OCR (Done)
 
 Eliminate per-word HTTP amplification and add visual crop retrieval:
 
@@ -115,32 +116,33 @@ Eliminate per-word HTTP amplification and add visual crop retrieval:
 
 Extend `pdomain-ocr-labeler-control` to cover review queues, page kinds, word ground-truth and validation, typography batch review, glyph marks, image crops, and `save-all`. Ship a thin `pdomain-ocr-labeler-mcp` stdio server backed strictly by the HTTP API.
 
-### REQ-5: Whole-book preparation and export gate parity
+### REQ-5: Whole-book preparation and export gate parity (Done)
 
-Remove or lift the 100-page cap in `api/pgdp.py` (with pagination or chunked preparation as needed) and ensure `export_cli.py` enforces the same text and typography review gates as `api/export.py`.
+- `POST /api/pgdp/prepare` (`src/pdomain_ocr_labeler_spa/api/pgdp.py`) lifts the 100-page cap to 10,000 `page_keys` per request and adds `all_pages=true` so `handle_prepare_pgdp` can paginate `command="pages"` through `SourceDataBridge` and prepare an entire book in one job.
+- `src/pdomain_ocr_labeler_spa/core/jobs/handlers/export_cli.py` now enforces full parity with `api/export.py` before writing any output: F-001 safe filter allowlist validation, mutually exclusive mode checks, single-page text-validation enforcement, unindexed validated legacy page rejection, full nine-label `typography_page_review` completeness, and verified sealed page leases frozen into `BlobStore` for `book-labeling-manifest.json` and `labeling-bundle.json` projects while retaining zero module-level FastAPI imports.
 
-### REQ-6: Tiered LLM labeling orchestrator
+### REQ-6: Subscription-driven LLM labeling workflow
 
-Implement a resumable pipeline that filters out high-confidence matches deterministically, sends diffs and crops to a fast bulk model (Haiku), escalates ambiguous or ornate cases to a stronger model (Sonnet), quarantines low-confidence words, and enforces hard USD and token ceilings.
+Implement a resumable subscription-driven agent skill and workflow driving `pdomain-ocr-labeler-mcp` / `pdomain-ocr-labeler-control` (zero paid API spend, per `b-20261216-0407-3e5d`). The workflow filters high-confidence matches deterministically, inspects visual crops for diffs and ornate typography, submits batch ground-truth, full nine-label inline typography, and glyph marks, and quarantines ambiguous words for human review.
 
 ### REQ-7: Automated verification and live pilot
 
-1. **Part 1 (CI, zero spend):** Add an end-to-end pytest suite driving a mock LLM client through `ocr-all`, `crop`, `gt-batch`, `typography/corrections-batch`, and DocTR export.
-2. **Part 2 (live pilot, owner-approved):** Run a 20–50 page pilot against human-gold pages to measure CER/WER, typography F1, region IoU, and USD per page before scaling to full books.
+1. **Part 1 (CI, zero spend):** Add an end-to-end pytest suite driving a mock LLM client through `ocr-all`, `crop`, `gt-batch`, `typography/corrections-batch`, glyph review, and DocTR export.
+2. **Part 2 (subscription pilot, zero API spend):** Run a 20–50 page pilot against human-gold pages using the subscription-driven workflow to measure CER/WER, typography F1, and region IoU before scaling to full books.
 
-## Owner Policy Decisions Required
+## Owner Policy Decisions (Resolved)
 
-The following five decisions govern policy-gated requirements (`REQ-2`, `REQ-6`, and `REQ-7` Part 2). Authorized engineering work (`REQ-1`, `REQ-3`, `REQ-4`, `REQ-5`, and `REQ-7` Part 1) proceeds independently.
+Owner briefs `b-20261216-0405-20d4` and `b-20261216-0407-3e5d` resolved all product-direction policy choices for `h-20261216-0325-8588`:
 
-1. **Silver-data policy:** May LLM-labeled datasets enter DocTR training directly as train-only `llm_silver` splits, or must model outputs remain proposals that require human spot-checks?
-2. **Labeling scope and export gate:** Should the first pass cover OCR text and bounding boxes (plus regions and page kinds) with an explicit typography gate bypass, or require full nine-label inline typography and glyph review?
-3. **Spend and model policy:** What per-book and total USD limits apply, which inference path is approved (interactive Haiku + Sonnet, Anthropic Batch API, or a local VLM), and is unattended spend authorized?
-4. **Book source priority:** Should the pilot start with the local PGDP corpus (which includes F2/P3 ground truth via `pdomain-source-data`) or raw non-PGDP scans (PDF / Archive.org)?
-5. **Orchestrator repository placement:** Should the LLM orchestrator live inside `pdomain-ocr-labeler-spa` as an optional extra, in a sibling CLI (`pdomain-ocr-cli` or `pdomain-source-data`), or as an external agent skill driving MCP?
+1. **Silver-data policy (`b-20261216-0405-20d4`):** LLM-produced labels use train-only `llm_silver` provenance, keeping human-gold validation and test sets isolated.
+2. **Labeling scope and export gate (`b-20261216-0405-20d4`):** The first pass covers full nine-label inline typography and glyph review — no typography export gate bypass.
+3. **Spend and model policy (`b-20261216-0407-3e5d`):** Subscription-driven execution (agent driving MCP/CLI, zero direct Anthropic API spend) rather than paid API keys.
+4. **Book source priority (`b-20261216-0407-3e5d`):** All product-direction choices are resolved; the pipeline supports both prepared PGDP books (`book-labeling-manifest.json` with F2/P3 ground truth) and ordinary local image projects.
+5. **Orchestrator placement (`b-20261216-0407-3e5d`):** Subscription-driven agent skill/workflow driving the MCP server and CLI rather than a separate paid-API daemon.
 
 ## Execution Order
 
-1. Complete `REQ-3` (crop, batch GT, batch typography, and `ocr-all` job) with full unit and integration pytest coverage and regenerated OpenAPI types.
-2. Complete `REQ-1` (sealed-lease DocTR export for prepared books) and `REQ-5` (whole-book preparation cap and `export_cli.py` gate parity).
-3. Complete `REQ-4` (full `pdomain-ocr-labeler-control` commands and thin `pdomain-ocr-labeler-mcp` stdio wrapper) and `REQ-7` Part 1 (mock-LLM CI end-to-end proof).
-4. Once the owner settles Decisions 1–5, execute `REQ-2`, `REQ-6`, and `REQ-7` Part 2.
+1. **Done:** `REQ-3` (crop, batch GT, batch typography, and `ocr-all` job) with full unit and integration pytest coverage and regenerated OpenAPI types.
+2. **Done:** `REQ-1` (sealed-lease DocTR export for prepared books) and `REQ-5` (whole-book preparation cap and `export_cli.py` gate parity).
+3. **Next:** `REQ-2` (train-only `llm_silver` provenance across writes and `DoctrExportManifest`) and `REQ-4` (full `pdomain-ocr-labeler-control` commands and thin `pdomain-ocr-labeler-mcp` stdio wrapper).
+4. **Final:** `REQ-6` (subscription-driven agent skill/workflow) and `REQ-7` (zero-spend mock-LLM CI end-to-end proof and subscription pilot).

@@ -6229,7 +6229,12 @@ export interface components {
             /** Project Id */
             project_id: string;
             /** Page Keys */
-            page_keys: string[];
+            page_keys?: string[];
+            /**
+             * All Pages
+             * @default false
+             */
+            all_pages: boolean;
             /** Request Id */
             request_id: string;
         };

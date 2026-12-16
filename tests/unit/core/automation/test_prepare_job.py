@@ -56,3 +56,213 @@ sys.exit(2)
     finally:
         await runner.stop()
         await background
+
+
+async def test_prepare_job_supports_over_100_explicit_page_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-5: prepare_pgdp forwards >100 explicit page_keys to the source-data bridge."""
+    package = tmp_path / "pdomain_source_data"
+    package.mkdir()
+    _ = (package / "__init__.py").write_text("")
+    _ = (package / "pgdp_review_cli.py").write_text(
+        """import json, sys
+req = json.load(sys.stdin)
+keys = req["page_keys"]
+print(json.dumps({
+    "ok": True,
+    "result": {
+        "project_id": req["project_id"],
+        "book_path": "/tmp/book",
+        "manifest_path": "/tmp/book/book-labeling-manifest.json",
+        "page_keys": keys,
+        "alignment_summaries": [],
+        "warnings": [],
+    },
+}))
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
+    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    page_keys = [f"{idx:04d}.png" for idx in range(250)]
+    job_id = runner.submit_idempotent(
+        "prepare_pgdp",
+        request_id="prep-250",
+        project_id="book250",
+        payload={"project_id": "book250", "page_keys": page_keys},
+    )
+    background = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                job = runner.get_job(job_id)
+                assert job is not None
+                if job.status in {JobStatus.COMPLETE, JobStatus.ERROR}:
+                    break
+                await asyncio.sleep(0.01)
+        assert job.status == JobStatus.COMPLETE, job.error_message
+        assert job.result["page_keys"] == page_keys
+    finally:
+        await runner.stop()
+        await background
+
+
+async def test_prepare_job_all_pages_paginates_catalog_and_prepares_whole_book(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-5: all_pages=True paginates command='pages' until next_offset is None, then prepares."""
+    package = tmp_path / "pdomain_source_data"
+    package.mkdir()
+    _ = (package / "__init__.py").write_text("")
+    _ = (package / "pgdp_review_cli.py").write_text(
+        """import json, sys
+req = json.load(sys.stdin)
+all_keys = [f"{i:04d}.png" for i in range(250)]
+if req["command"] == "pages":
+    offset = req["offset"]
+    limit = req["limit"]
+    chunk = all_keys[offset : offset + limit]
+    next_offset = offset + len(chunk) if offset + len(chunk) < len(all_keys) else None
+    print(json.dumps({
+        "ok": True,
+        "result": {
+            "project_id": req["project_id"],
+            "title": "Whole Book",
+            "pages": [{"page_key": k, "available_rounds": ["F2", "P3"]} for k in chunk],
+            "offset": offset,
+            "limit": limit,
+            "next_offset": next_offset,
+            "page_count": len(all_keys),
+            "warnings": [],
+        },
+    }))
+elif req["command"] == "prepare":
+    print(json.dumps({
+        "ok": True,
+        "result": {
+            "project_id": req["project_id"],
+            "book_path": "/tmp/whole-book",
+            "manifest_path": "/tmp/whole-book/book-labeling-manifest.json",
+            "page_keys": req["page_keys"],
+            "alignment_summaries": [],
+            "warnings": [],
+        },
+    }))
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
+    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    job_id = runner.submit_idempotent(
+        "prepare_pgdp",
+        request_id="prep-all",
+        project_id="book-all",
+        payload={"project_id": "book-all", "all_pages": True},
+    )
+    background = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                job = runner.get_job(job_id)
+                assert job is not None
+                if job.status in {JobStatus.COMPLETE, JobStatus.ERROR}:
+                    break
+                await asyncio.sleep(0.01)
+        assert job.status == JobStatus.COMPLETE, job.error_message
+        assert len(job.result["page_keys"]) == 250
+        assert job.result["page_keys"][0] == "0000.png"
+        assert job.result["page_keys"][-1] == "0249.png"
+    finally:
+        await runner.stop()
+        await background
+
+
+async def test_prepare_job_all_pages_rejects_stalled_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-5: stalled next_offset fails cleanly with source_protocol_error."""
+    package = tmp_path / "pdomain_source_data"
+    package.mkdir()
+    _ = (package / "__init__.py").write_text("")
+    _ = (package / "pgdp_review_cli.py").write_text(
+        """import json, sys
+req = json.load(sys.stdin)
+print(json.dumps({
+    "ok": True,
+    "result": {
+        "pages": [{"page_key": "0001.png"}],
+        "next_offset": req["offset"],
+    },
+}))
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
+    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    job_id = runner.submit_idempotent(
+        "prepare_pgdp",
+        request_id="prep-stall",
+        project_id="book-stall",
+        payload={"project_id": "book-stall", "all_pages": True},
+    )
+    background = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                job = runner.get_job(job_id)
+                assert job is not None
+                if job.status == JobStatus.ERROR:
+                    break
+                await asyncio.sleep(0.01)
+        result = to_public_job(job).result
+        assert result is not None
+        assert result["source_error"]["error"] == "source_protocol_error"
+    finally:
+        await runner.stop()
+        await background
+
+
+async def test_prepare_job_all_pages_rejects_empty_batch_with_advancing_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-5: empty pages batch with next_offset > offset terminates with source_protocol_error."""
+    package = tmp_path / "pdomain_source_data"
+    package.mkdir()
+    _ = (package / "__init__.py").write_text("")
+    _ = (package / "pgdp_review_cli.py").write_text(
+        """import json, sys
+req = json.load(sys.stdin)
+print(json.dumps({
+    "ok": True,
+    "result": {
+        "pages": [],
+        "next_offset": req["offset"] + 100,
+    },
+}))
+"""
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
+    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    job_id = runner.submit_idempotent(
+        "prepare_pgdp",
+        request_id="prep-empty-batch",
+        project_id="book-empty-batch",
+        payload={"project_id": "book-empty-batch", "all_pages": True},
+    )
+    background = asyncio.create_task(runner.run_forever())
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                job = runner.get_job(job_id)
+                assert job is not None
+                if job.status == JobStatus.ERROR:
+                    break
+                await asyncio.sleep(0.01)
+        result = to_public_job(job).result
+        assert result is not None
+        assert result["source_error"]["error"] == "source_protocol_error"
+    finally:
+        await runner.stop()
+        await background

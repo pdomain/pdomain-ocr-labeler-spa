@@ -253,6 +253,7 @@ def _write_book(
     page_count: int = 4,
     valid_images: bool = False,
     edition_companion: bool = False,
+    taxonomy: TypographyTaxonomy | None = None,
 ) -> BookLabelingManifest:
     root.mkdir()
     source = root / "source"
@@ -287,7 +288,7 @@ def _write_book(
             page_ids=page_ids,
             relation_id=edition_relation_id,
         )
-    taxonomy = TypographyTaxonomy(
+    taxonomy = taxonomy or TypographyTaxonomy(
         version="labeler-v1",
         labels=(
             TypographyTaxonomyLabel(
