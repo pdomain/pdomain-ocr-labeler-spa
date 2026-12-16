@@ -118,6 +118,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Export a single page (0-based index). Default: all validated pages.",
     )
     parser.add_argument(
+        "--dataset-split",
+        choices=("train", "validation", "test"),
+        default="train",
+        help=(
+            "Dataset split. llm_silver and mixed pages are train-only. "
+            "validation and test seal the exported human-gold pages."
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -379,16 +388,42 @@ def _gate_and_freeze_page(
     page: object,
     project_state: ProjectState,
     image_paths: list[Path],
+    dataset_split: str,
 ) -> tuple[ExportPageRef, Path, object]:
     """Enforce text/typography review under a verified lease and freeze immutable blobs."""
     from pdomain_book_tools.ocr.page import Page
 
     from ....api.typography import typography_page_review
+    from ....core.label_provenance import (
+        LabelProvenanceLog,
+        PageProvenance,
+        ProvenanceIsolationError,
+        parse_dataset_split,
+        plan_export,
+    )
     from ._labeling_page_lease import leased_labeling_page
-    from .export import _resolve_ref_image, freeze_export_page, load_frozen_export_page
+    from .export import (
+        _resolve_ref_image,
+        freeze_export_page,
+        load_frozen_export_page,
+        stamp_frozen_provenance,
+    )
 
+    split = parse_dataset_split(dataset_split)
     try:
         with leased_labeling_page(project_state, ref.page_index):
+            loaded_for_provenance = project_state.loaded_project
+            provenance_root = getattr(loaded_for_provenance, "project_root", None)
+            if isinstance(provenance_root, Path):
+                page_provenance = LabelProvenanceLog(provenance_root).page_state(ref.page_index)
+            else:
+                page_provenance = PageProvenance(
+                    page_index=ref.page_index,
+                    actor=None,
+                    provenance_tier=None,
+                    eval_role=None,
+                )
+            plan_export((page_provenance,), split)
             review = typography_page_review(project_id, ref.page_index, project_state, page=page)
             if not review.complete:
                 raise ExportGateError(
@@ -422,12 +457,15 @@ def _gate_and_freeze_page(
                     blob_project_dir=loaded_project.project_root / ".pd-pages",
                     expected_image_sha256=expected_image_sha256,
                 )
+                stamp_frozen_provenance(snapshot, page_provenance)
                 frozen_page, frozen_image = load_frozen_export_page(snapshot)
                 return ref, frozen_image, frozen_page
 
             if project_state.has_book_labeling_session or loaded_bundle is not None:
                 raise ExportGateError("immutable book or bundle export requires a book-tools Page snapshot")
             return ref, image_path, page
+    except ProvenanceIsolationError as exc:
+        raise ExportGateError(str(exc)) from exc
     except ExportGateError:
         raise
     except ValueError as exc:
@@ -450,21 +488,33 @@ async def _run_export(
     classification: bool,
     page_index: int | None,
     project_root: Path | None = None,
+    dataset_split: str = "train",
 ) -> int:
     """Core async export logic — enforces the same review/immutability gates as ``api/export.py``.
 
     Returns the count of pages exported.
     """
     from datetime import UTC, datetime
+    from functools import partial
 
+    from ....core.label_provenance import (
+        LabelProvenanceLog,
+        PageProvenance,
+        ProvenanceIsolationError,
+        parse_dataset_split,
+        plan_export,
+    )
     from .export import (
         _DOCTR_EXPORT_DIRNAME,
         _build_task_stats,
         _count_exported_words,
         _export_page_to_output_roots,
         _write_export_manifest,
+        _write_export_page,
         export_output_dir,
     )
+
+    split = parse_dataset_split(dataset_split)
 
     _validate_cli_export_options(
         style_filters=style_filters,
@@ -502,6 +552,27 @@ async def _run_export(
             selected=selected,
         )
 
+        loaded_for_plan = project_state.loaded_project
+        plan_root = getattr(loaded_for_plan, "project_root", None)
+        if not isinstance(plan_root, Path):
+            plan_root = resolved_root if isinstance(resolved_root, Path) else None
+        if split != "train" and plan_root is None:
+            raise ProvenanceIsolationError("a human-gold eval export requires the project provenance log")
+        export_pages = [
+            (
+                LabelProvenanceLog(plan_root).page_state(ref.page_index)
+                if plan_root is not None
+                else PageProvenance(
+                    page_index=ref.page_index,
+                    actor=None,
+                    provenance_tier=None,
+                    eval_role=None,
+                )
+            )
+            for ref, _page in selected
+        ]
+        export_plan = plan_export(export_pages, split)
+
         # Gate and freeze every selected page BEFORE writing any export output.
         gated_pages = [
             _gate_and_freeze_page(
@@ -510,6 +581,7 @@ async def _run_export(
                 page=page,
                 project_state=project_state,
                 image_paths=image_paths,
+                dataset_split=split,
             )
             for ref, page in selected
         ]
@@ -525,12 +597,15 @@ async def _run_export(
 
         subfolders = style_filters or ["all"]
         output_roots = {sf: export_output_dir(data_root, project_id, sf) for sf in subfolders}
+        project_export_root = data_root / _DOCTR_EXPORT_DIRNAME / project_id
+        export_existed = project_export_root.exists()
 
         exported_count = 0
         words_det = 0
         words_rec = 0
         for page_num, (ref, image_path, page) in enumerate(gated_pages):
-            _export_page_to_output_roots(
+            write_page = partial(
+                _export_page_to_output_roots,
                 page,
                 image_path,
                 output_roots,
@@ -540,6 +615,15 @@ async def _run_export(
                 detection=detection,
                 recognition=recognition,
                 classification=classification,
+            )
+            _write_export_page(
+                project_root=plan_root,
+                page_index=ref.page_index,
+                dataset_split=split,
+                actor=export_plan.actor,
+                write_page=write_page,
+                export_root=project_export_root,
+                export_existed=export_existed,
             )
 
             det_words, rec_words = _count_exported_words(page, None)
@@ -565,6 +649,7 @@ async def _run_export(
                     words_detection=words_det,
                     words_recognition=words_rec,
                 ),
+                provenance=export_plan,
             )
 
         return exported_count
@@ -599,6 +684,7 @@ def main() -> None:
                 classification=args.classification,
                 page_index=args.page_index,
                 project_root=args.project_root,
+                dataset_split=args.dataset_split,
             )
         )
     except (ExportGateError, ValueError) as exc:

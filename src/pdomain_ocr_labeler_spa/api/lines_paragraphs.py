@@ -100,11 +100,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
 from ..core.jobs import JobRunner
+from ..core.label_provenance import ProvenanceIsolationError, current_review_write
 from ..core.persistence.config_yaml import AppConfig
 from ..core.persistence.page_store import LabelerPageStore
 from ..core.project_state import PageState, ProjectState
 from ..core.word_identity import clear_page_reading_orders
 from ..settings import Settings
+from ._page_content import restore_saved_page_after_isolation
 from .dependencies import (
     bind_page_labeling_lease,
     get_app_config,
@@ -116,6 +118,7 @@ from .dependencies import (
 from .middleware.error_handler import ApiError
 from .pages import PagePayload
 from .refine import RefineJobResponse
+from .review_provenance import guard_review_write
 from .words import (
     _GT_FORBIDDEN_CODEPOINTS,
     _apply_word_validated,
@@ -129,7 +132,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/projects",
     tags=["lines", "paragraphs"],
-    dependencies=[Depends(bind_page_labeling_lease)],
+    dependencies=[Depends(bind_page_labeling_lease), Depends(guard_review_write)],
 )
 
 
@@ -613,6 +616,15 @@ def _finalize_structural_edit(
     _persist_content_best_effort(page=page, pstate=pstate, store=store, changes=changes)
 
 
+def _review_kind(changes: list[dict[str, Any]]) -> str:
+    if not changes:
+        return "line"
+    raw_kind = changes[0].get("type")
+    if isinstance(raw_kind, str) and raw_kind:
+        return raw_kind
+    return "line"
+
+
 def _persist_content_best_effort(
     *,
     page: Any,
@@ -642,7 +654,13 @@ def _persist_content_best_effort(
             store=store,
             changes=changes,
             labeler_sidecars=pstate,
+            review=current_review_write(),
+            page_index=pstate.page_index,
+            kind=_review_kind(changes),
         )
+    except ProvenanceIsolationError:
+        restore_saved_page_after_isolation(store, pstate)
+        raise
     except Exception as exc:  # pragma: no cover - best-effort persistence
         log.warning("_persist_content_best_effort: store write failed page_id=%s: %s", pstate.page_id, exc)
 
@@ -1302,7 +1320,13 @@ def copy_gt_batch(
                     store=store,
                     changes=[{"type": "copy_gt_batch", "scope": body.scope, "direction": body.direction}],
                     labeler_sidecars=pstate,
+                    review=current_review_write(),
+                    page_index=page_index,
+                    kind="copy_gt_batch",
                 )
+            except ProvenanceIsolationError:
+                restore_saved_page_after_isolation(store, pstate)
+                raise
             except Exception as exc:  # pragma: no cover - best-effort
                 log.warning("copy_gt_batch: store write failed page_id=%s: %s", pstate.page_id, exc)
 

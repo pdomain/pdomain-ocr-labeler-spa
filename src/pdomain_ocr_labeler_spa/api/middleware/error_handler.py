@@ -63,6 +63,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import Request
 
 from ...core.exceptions import BoundingBoxGeometryError, UnsupportedRuntimeError
+from ...core.label_provenance import ProvenanceIsolationError
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +147,16 @@ def install_error_handlers(app: FastAPI) -> None:
                 error="unsupported_runtime",
                 message=str(exc),
                 details={"missing": list(exc.missing)},
+            ).model_dump(),
+        )
+
+    @app.exception_handler(ProvenanceIsolationError)
+    async def _provenance_exc(_request: Request, exc: ProvenanceIsolationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content=ApiError(
+                error="provenance_isolation",
+                message=str(exc),
             ).model_dump(),
         )
 

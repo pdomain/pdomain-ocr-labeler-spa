@@ -99,6 +99,7 @@ from .core.regions.poetry import PoetryDetector
 from .core.regions.text_layout import TextLayoutDetector
 from .core.source_root_state import SourceRootCarrier
 from .core.startup_discovery import resolve_initial_project
+from .middleware.label_provenance import LabelProvenanceMiddleware
 from .middleware.local_trust import LocalTrustMiddleware
 from .settings import (
     Settings,
@@ -425,7 +426,14 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_allowed_origins,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Authorization", "X-Request-ID"],
+        allow_headers=[
+            "Content-Type",
+            "Authorization",
+            "X-Request-ID",
+            "X-Label-Actor",
+            "X-Provenance-Tier",
+            "X-Eval-Role",
+        ],
     )
 
     # F-002: LocalTrustMiddleware blocks cross-origin requests to
@@ -435,6 +443,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     # before this middleware fires. Requests without an Origin header
     # (curl, TestClient) are passed through unchanged.
     app.add_middleware(LocalTrustMiddleware)
+
+    # Inside RequestIdMiddleware so a bad provenance header still has a
+    # request id, and outside the routers so the review context is bound
+    # before a route runs.
+    app.add_middleware(LabelProvenanceMiddleware)
 
     # Spec §2 step 8 + §12: RequestIdMiddleware is added LAST so it
     # becomes the OUTERMOST layer. Starlette's ``add_middleware``

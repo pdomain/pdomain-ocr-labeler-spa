@@ -24,6 +24,7 @@ from __future__ import annotations
 import enum
 import logging
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
@@ -75,6 +76,7 @@ class ExportRequest(BaseModel):
     detection_only: bool = False
     recognition_only: bool = False
     regions_only: bool = False
+    dataset_split: Literal["train", "validation", "test"] = "train"
 
     @field_validator("style_filters", mode="before")
     @classmethod
@@ -151,6 +153,9 @@ class ExportManifest(BaseModel):
     created_at: str
     page_count: int = 0
     tasks: dict[str, dict[str, int]] = {}
+    provenance_tier: str | None = None
+    train_only: bool = False
+    dataset_split: str | None = None
 
 
 def _manifest_path(data_root: Path) -> Path:
@@ -196,6 +201,8 @@ def _export_manifests_for_project(data_root: Path, project_id: str) -> list[Expo
         count = task_body.get("item_count", 0)
         if isinstance(count, int | float):
             tasks[task_name] = {"item_count": int(count)}
+    tier = entry.get("provenance_tier")
+    split = entry.get("dataset_split")
     return [
         ExportManifest(
             job_id=f"doctr-export:{project_id}:{exported_at}",
@@ -203,6 +210,9 @@ def _export_manifests_for_project(data_root: Path, project_id: str) -> list[Expo
             created_at=exported_at,
             page_count=page_count,
             tasks=tasks,
+            provenance_tier=tier if isinstance(tier, str) else None,
+            train_only=entry.get("train_only") is True,
+            dataset_split=split if isinstance(split, str) else None,
         )
     ]
 
@@ -214,6 +224,7 @@ def _freeze_selected_page(
     project: object,
     project_state: ProjectState,
     target_store: LabelerPageStore | None,
+    dataset_split: Literal["train", "validation", "test"],
 ) -> dict[str, object] | JSONResponse:
     """Verify text/typography review under a page lease and freeze page + image blobs."""
     from ..core.jobs.handlers.export import (
@@ -222,7 +233,9 @@ def _freeze_selected_page(
         _resolve_ref_image,
         freeze_export_page,
         load_export_page,
+        stamp_frozen_provenance,
     )
+    from ..core.label_provenance import LabelProvenanceLog, ProvenanceIsolationError, plan_export
     from ..core.models import Project
     from .typography import typography_page_review
 
@@ -261,7 +274,9 @@ def _freeze_selected_page(
                         )
                     image_path = resolved
                     expected_image_sha256 = None
-                return freeze_export_page(
+                page_provenance = LabelProvenanceLog(project.project_root).page_state(ref.page_index)
+                plan_export((page_provenance,), dataset_split)
+                snapshot = freeze_export_page(
                     page=page,
                     image_path=image_path,
                     page_index=ref.page_index,
@@ -269,6 +284,13 @@ def _freeze_selected_page(
                     blob_project_dir=project.project_root / ".pd-pages",
                     expected_image_sha256=expected_image_sha256,
                 )
+                stamp_frozen_provenance(snapshot, page_provenance)
+                return snapshot
+        except ProvenanceIsolationError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"error": "provenance_isolation", "message": str(exc), "details": None},
+            )
         except ValueError as exc:
             return JSONResponse(
                 status_code=422,
@@ -347,6 +369,7 @@ def start_export(
             project=project,
             project_state=project_state,
             target_store=target_store,
+            dataset_split=body.dataset_split,
         )
         if isinstance(outcome, JSONResponse):
             return outcome
@@ -364,6 +387,8 @@ def start_export(
             "include_classification": body.include_classification,
             "detection_only": body.detection_only,
             "recognition_only": body.recognition_only,
+            "dataset_split": body.dataset_split,
+            "provenance_project_root": None if project is None else str(project.project_root),
         },
     )
     return JSONResponse(

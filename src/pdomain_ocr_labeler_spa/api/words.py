@@ -90,6 +90,7 @@ from .pages import (
     _save_to_store_best_effort,
     _store_persist_failed_response,
 )
+from .review_provenance import guard_review_write
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -105,7 +106,7 @@ _GT_FORBIDDEN_CODEPOINTS: frozenset[int] = frozenset(range(0xFB00, 0xFB07)) | {0
 router = APIRouter(
     prefix="/api/projects",
     tags=["words"],
-    dependencies=[Depends(bind_page_labeling_lease)],
+    dependencies=[Depends(bind_page_labeling_lease), Depends(guard_review_write)],
 )
 
 

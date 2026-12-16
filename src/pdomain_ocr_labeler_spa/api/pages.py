@@ -24,6 +24,7 @@ from ..core.glyph.bulk_mark import GlyphBulkMarkParams, apply_bulk_mark
 from ..core.ground_truth_matcher import rematch_page
 from ..core.jobs import JobRunner, JobStatus
 from ..core.jobs.publication import job_change_broker
+from ..core.label_provenance import ProvenanceIsolationError, current_review_write
 from ..core.labeler_extension import LabelerPageExtension
 from ..core.models import (
     BBox,
@@ -51,6 +52,7 @@ from ..core.regions.proposal_log import RegionProposalLog
 from ..core.regions.resolver import resolve_regions
 from ..core.selection import SelectionMode, apply_selection
 from ..settings import Settings
+from ._page_content import restore_saved_page_after_isolation
 from .dependencies import (
     bind_page_labeling_lease,
     get_app_config,
@@ -60,6 +62,7 @@ from .dependencies import (
     get_settings,
 )
 from .middleware.error_handler import ApiError
+from .review_provenance import guard_review_write
 
 if TYPE_CHECKING:
     from pdomain_ops.pages import ProvenanceNode
@@ -80,7 +83,7 @@ _ocr_unavailable_warned_projects: set[str] = set()
 router = APIRouter(
     prefix="/api/projects/{project_id}/pages",
     tags=["pages"],
-    dependencies=[Depends(bind_page_labeling_lease)],
+    dependencies=[Depends(bind_page_labeling_lease), Depends(guard_review_write)],
 )
 
 
@@ -545,6 +548,12 @@ def _save_to_store_best_effort(
     """
     if store is None or pstate.page_id is None:
         return True
+    review = current_review_write()
+    kind = "review"
+    if changes:
+        raw_kind = changes[0].get("type")
+        if isinstance(raw_kind, str) and raw_kind:
+            kind = raw_kind
     try:
         page = _resolve_page_object_for_pages(pstate)
         if page is not None and callable(getattr(page, "to_dict", None)):
@@ -554,10 +563,23 @@ def _save_to_store_best_effort(
                 store=store,
                 changes=changes,
                 labeler_sidecars=pstate,
+                review=review,
+                page_index=pstate.page_index,
+                kind=kind,
             )
         else:
-            save_page_to_store(page_id=pstate.page_id, changes=changes, store=store)
+            save_page_to_store(
+                page_id=pstate.page_id,
+                changes=changes,
+                store=store,
+                review=review,
+                page_index=pstate.page_index,
+                kind=kind,
+            )
         return True
+    except ProvenanceIsolationError:
+        restore_saved_page_after_isolation(store, pstate)
+        raise
     except Exception as exc:  # pragma: no cover - defensive
         log.warning("_save_to_store_best_effort: failed page_id=%s: %s", pstate.page_id, exc)
         return False
@@ -2045,6 +2067,9 @@ def save_page(
                         store=store,
                         changes=changes,
                         labeler_sidecars=pstate,
+                        review=current_review_write(),
+                        page_index=page_index,
+                        kind="save_page",
                     )
                     content_saved = True
                 else:
@@ -2058,7 +2083,13 @@ def save_page(
                         page_id=pstate.page_id,
                         changes=changes,
                         store=store,
+                        review=current_review_write(),
+                        page_index=page_index,
+                        kind="save_page",
                     )
+            except ProvenanceIsolationError:
+                restore_saved_page_after_isolation(store, pstate)
+                raise
             except Exception as exc:
                 log.exception("save_page: store persist failed project=%s page=%d", project_id, page_index)
                 return JSONResponse(
@@ -2350,7 +2381,13 @@ def rematch_gt(
                     store=page_store,
                     changes=[{"type": "rematch_gt", "page_index": page_index}],
                     labeler_sidecars=pstate,
+                    review=current_review_write(),
+                    page_index=page_index,
+                    kind="rematch_gt",
                 )
+            except ProvenanceIsolationError:
+                restore_saved_page_after_isolation(page_store, pstate)
+                raise
             except Exception as exc:
                 log.warning(
                     "rematch_gt: store write failed page_id=%s: %s",
@@ -2432,7 +2469,14 @@ def _confirm_page_kind_locked(
                 store=page_store,
                 changes=[{"type": "page_kind", "page_index": page_index, "kind": kind.value}],
                 labeler_sidecars=pstate,
+                review=current_review_write(),
+                page_index=page_index,
+                kind="page_kind",
             )
+        except ProvenanceIsolationError:
+            page.page_kind = prior_kind
+            pstate.generation = prior_generation
+            raise
         except Exception as exc:
             # The store never received this confirmation, and no reviewed
             # marker is written below — restore the prior in-memory state so

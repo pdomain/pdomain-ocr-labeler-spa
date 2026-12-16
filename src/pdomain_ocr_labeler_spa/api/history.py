@@ -22,7 +22,7 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends
@@ -30,6 +30,13 @@ from fastapi.responses import JSONResponse
 from pdomain_book_tools.ocr.page import Page
 from pydantic import BaseModel
 
+from ..core.label_provenance import (
+    LabelProvenanceLog,
+    ReviewWrite,
+    admit_review_write,
+    current_review_write,
+    merge_node_extra,
+)
 from ..core.labeler_sidecars import LabelerSidecars, apply_sidecars_to_page_state
 from ..core.models import PageSource
 from ..core.page_history import HistoryOp, build_history_marker_node, build_version_list, derive_history
@@ -56,6 +63,7 @@ from .pages import (
     _resolve_page_object_for_pages,
     _resolve_undo_depth,
 )
+from .review_provenance import guard_review_write
 
 if TYPE_CHECKING:
     from pdomain_ops.page_aggregate import PageAggregate
@@ -66,7 +74,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/api/projects/{project_id}/pages",
     tags=["pages"],
-    dependencies=[Depends(bind_page_labeling_lease)],
+    dependencies=[Depends(bind_page_labeling_lease), Depends(guard_review_write)],
 )
 
 
@@ -459,11 +467,21 @@ def _execute_history_op(
                 restored_blob_hash=restored_hash,
                 parent_id=graph.head_id,
             )
+            write = current_review_write()
+            provenance_log = LabelProvenanceLog(project.project_root)
+            tier, role = admit_review_write(
+                existing=provenance_log.page_state(page_index),
+                incoming=write,
+            )
+            stored = ReviewWrite(actor=write.actor, provenance_tier=tier, eval_role=role)
+            merged_extra: dict[str, Any] = dict(merge_node_extra(marker.extra, stored))
+            marker = marker.model_copy(update={"extra": merged_extra})
             agg.labeler_edited(
                 provenance_node=marker,
                 changes=[{"type": op, "restores": target, "undoes": current}],
             )
             store.save_page(agg)
+            provenance_log.record(page_index=page_index, kind="history", write=write)
             active_page_id = page_id
 
         # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-

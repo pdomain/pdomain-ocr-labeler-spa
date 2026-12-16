@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from pdomain_book_tools.ocr.page import Page
 
     from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
+    from pdomain_ocr_labeler_spa.core.project_state import PageState
 
 log = logging.getLogger(__name__)
 
@@ -60,4 +61,40 @@ def load_page_from_store(
         return None
 
 
-__all__ = ["load_page_from_store"]
+def restore_saved_page_after_isolation(store: LabelerPageStore, pstate: PageState) -> None:
+    """Put the last stored page back when a review write is refused.
+
+    Routes edit the in-memory page before the save. A refused ``llm_silver``
+    write must not stay there, or the next allowed human-gold save would
+    persist it onto a sealed eval page. The store head is still the pre-edit
+    page because the refusal happens before ``save_page``.
+    """
+    page_id = pstate.page_id
+    record = pstate.page_record
+    if page_id is None or record is None:
+        return
+    restored = load_page_from_store(store, page_id)
+    if restored is None:
+        return
+    source = getattr(record, "source", None)
+    index = getattr(record, "page_index", None)
+    from pdomain_ocr_labeler_spa.core.models import PageSource
+
+    if not isinstance(source, PageSource) or isinstance(index, bool) or not isinstance(index, int):
+        return
+    from pdomain_ocr_labeler_spa.core.labeler_sidecars import (
+        apply_sidecars_from_payload,
+        apply_sidecars_to_page_state,
+        sidecars_from_page,
+    )
+    from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome
+
+    pstate.page_record = PageLoadOutcome(page_index=index, source=source, payload=restored)
+    pstate.generation = pstate.last_saved_generation
+    if sidecars_from_page(restored) is not None:
+        apply_sidecars_from_payload(pstate, restored)
+    else:
+        apply_sidecars_to_page_state(pstate, None)
+
+
+__all__ = ["load_page_from_store", "restore_saved_page_after_isolation"]

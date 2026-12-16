@@ -28,6 +28,7 @@ from pdomain_book_contracts.annotation import PageKind
 from pydantic import BaseModel, BeforeValidator, Field
 
 from ..core.jobs import JobRunner
+from ..core.label_provenance import LabelProvenanceLog, admit_review_write, current_review_write
 from ..core.page_kind.proposal_log import PageKindProposalLog
 from ..core.page_kind.reviewed_store import PageKindReviewedStore, is_marker_reviewed
 from ..core.page_state import PageLoader, PageLoadOutcome, ensure_page_model
@@ -42,6 +43,7 @@ from .pages import (
     _normalize_page_kind_input,
     _resolve_page_object_for_pages,
 )
+from .review_provenance import guard_review_write
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,7 +54,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/projects", tags=["page-kinds"])
+router = APIRouter(
+    prefix="/api/projects",
+    tags=["page-kinds"],
+    dependencies=[Depends(guard_review_write)],
+)
 
 _BulkStatus = Literal["confirmed", "not_loaded", "store_unavailable", "persist_failed"]
 
@@ -335,6 +341,11 @@ def confirm_page_kinds_bulk(
                 ).model_dump(),
             )
         seen.add(item.page_index)
+
+    provenance = LabelProvenanceLog(project.project_root)
+    incoming = current_review_write()
+    for item in body.pages:
+        admit_review_write(existing=provenance.page_state(item.page_index), incoming=incoming)
 
     loader = _bulk_page_loader(runner, project_state, settings)
 

@@ -4216,6 +4216,15 @@ export interface components {
                     [key: string]: number;
                 };
             };
+            /** Provenance Tier */
+            provenance_tier?: string | null;
+            /**
+             * Train Only
+             * @default false
+             */
+            train_only: boolean;
+            /** Dataset Split */
+            dataset_split?: string | null;
         };
         /**
          * ExportRequest
@@ -4255,6 +4264,12 @@ export interface components {
              * @default false
              */
             regions_only: boolean;
+            /**
+             * Dataset Split
+             * @default train
+             * @enum {string}
+             */
+            dataset_split: "train" | "validation" | "test";
         };
         /**
          * ExportResponse

@@ -356,6 +356,7 @@ describe("RegionDetail", () => {
         detection_only: false,
         recognition_only: false,
         regions_only: true,
+        dataset_split: "train",
       }),
     );
   });
