@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import enum
 import logging
-import re
 from pathlib import Path
 
 from fastapi import APIRouter, Depends
@@ -31,6 +30,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator, model_validator
 
 from ..core.jobs import JobRunner
+from ..core.jobs.handlers._labeling_page_lease import leased_labeling_page
+from ..core.jobs.handlers.export import SAFE_EXPORT_LABEL_RE, validate_export_label
 from ..core.persistence.page_store import LabelerPageStore
 from ..core.project_state import ProjectState
 from ..settings import Settings
@@ -48,11 +49,8 @@ logger = logging.getLogger(__name__)
 # Validation — F-001 path-traversal guard
 # ---------------------------------------------------------------------------
 
-# Allowlist: starts with alphanumeric; remaining chars may be alphanumeric,
-# space, hyphen, or underscore; max 63 chars total.  This admits all current
-# style labels ("italics", "small caps", "drop cap", "footnote marker",
-# "all", …) while rejecting traversal sequences and filesystem separators.
-_SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-]{0,62}$")
+# Allowlist shared with core/jobs/handlers/export.py (F-001 path-traversal guard).
+_SAFE_LABEL_RE = SAFE_EXPORT_LABEL_RE
 
 
 class ExportScope(str, enum.Enum):
@@ -88,10 +86,7 @@ class ExportRequest(BaseModel):
         """
         if not isinstance(v, list):
             raise ValueError("style_filters must be a list")
-        for label in v:
-            if not isinstance(label, str) or not _SAFE_LABEL_RE.match(label):
-                raise ValueError(f"Invalid style filter {label!r}: must match {_SAFE_LABEL_RE.pattern}")
-        return v  # type: ignore[return-value]
+        return [validate_export_label(label, field_name="style filter") for label in v]
 
     @field_validator("component_filter", mode="before")
     @classmethod
@@ -103,9 +98,7 @@ class ExportRequest(BaseModel):
         """
         if v is None:
             return None
-        if not isinstance(v, str) or not _SAFE_LABEL_RE.match(v):
-            raise ValueError(f"Invalid component_filter {v!r}: must match {_SAFE_LABEL_RE.pattern}")
-        return v
+        return validate_export_label(v, field_name="component_filter")
 
     @model_validator(mode="after")
     def _validate_scope_and_mode_constraints(self) -> ExportRequest:
@@ -214,6 +207,75 @@ def _export_manifests_for_project(data_root: Path, project_id: str) -> list[Expo
     ]
 
 
+def _freeze_selected_page(
+    *,
+    project_id: str,
+    ref: object,
+    project: object,
+    project_state: ProjectState,
+    target_store: LabelerPageStore | None,
+) -> dict[str, object] | JSONResponse:
+    """Verify text/typography review under a page lease and freeze page + image blobs."""
+    from ..core.jobs.handlers.export import (
+        ExportPageRef,
+        _page_is_validated,
+        _resolve_ref_image,
+        freeze_export_page,
+        load_export_page,
+    )
+    from ..core.models import Project
+    from .typography import typography_page_review
+
+    assert isinstance(ref, ExportPageRef)
+    assert isinstance(project, Project)
+    with project_state.get_page_lock(ref.page_index):
+        page = load_export_page(ref, target_store)
+        if page is None or not _page_is_validated(page):
+            return JSONResponse(
+                status_code=409,
+                content={"detail": "persisted page changed before immutable export snapshot"},
+            )
+        try:
+            with leased_labeling_page(project_state, ref.page_index):
+                review = typography_page_review(project_id, ref.page_index, project_state, page=page)
+                if not review.complete:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "detail": "text and typography review must be complete before export",
+                            "review": review.model_dump(mode="json"),
+                        },
+                    )
+                loaded_bundle = project_state.loaded_labeling_bundle
+                if loaded_bundle is not None:
+                    image_path = Path(f"/proc/self/fd/{loaded_bundle.image_descriptor}")
+                    expected_image_sha256: str | None = loaded_bundle.bundle.image_sha256
+                elif project_state.has_book_labeling_session:
+                    raise ValueError(f"book page {ref.page_index} has no bound caller lease")
+                else:
+                    resolved = _resolve_ref_image(ref, [Path(path) for path in project.image_paths])
+                    if resolved is None:
+                        return JSONResponse(
+                            status_code=409,
+                            content={"detail": "reviewed page image is unavailable for immutable export"},
+                        )
+                    image_path = resolved
+                    expected_image_sha256 = None
+                return freeze_export_page(
+                    page=page,
+                    image_path=image_path,
+                    page_index=ref.page_index,
+                    prefix=ref.prefix,
+                    blob_project_dir=project.project_root / ".pd-pages",
+                    expected_image_sha256=expected_image_sha256,
+                )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": f"invalid_labeling_page: {exc}"},
+            )
+
+
 @router.post("/{project_id}/export", response_model=ExportResponse, status_code=202)
 def start_export(
     *,
@@ -230,8 +292,6 @@ def start_export(
     caller opens ``EventSource(/api/jobs/{job_id}/events)`` to receive
     progress and the terminal event.
     """
-    from .typography import typography_page_review
-
     project = project_state.loaded_project
     if body.regions_only:
         return _start_region_export(
@@ -242,15 +302,8 @@ def start_export(
             settings=settings,
             page_store=page_store,
         )
-    if project is not None and project.project_id == project_id and project_state.has_book_labeling_session:
-        return JSONResponse(
-            status_code=422,
-            content={"detail": "export is unavailable for immutable book source pages"},
-        )
     from ..core.jobs.handlers.export import (
         _page_is_validated,
-        _resolve_ref_image,
-        freeze_export_page,
         load_export_page,
         resolve_export_page_refs,
     )
@@ -287,38 +340,17 @@ def start_export(
 
     frozen_pages: list[dict[str, object]] = []
     for ref, _page in selected:
-        with project_state.get_page_lock(ref.page_index):
-            page = load_export_page(ref, target_store)
-            if page is None or not _page_is_validated(page):
-                return JSONResponse(
-                    status_code=409,
-                    content={"detail": "persisted page changed before immutable export snapshot"},
-                )
-            review = typography_page_review(project_id, ref.page_index, project_state, page=page)
-            if not review.complete:
-                return JSONResponse(
-                    status_code=409,
-                    content={
-                        "detail": "text and typography review must be complete before export",
-                        "review": review.model_dump(mode="json"),
-                    },
-                )
-            assert project is not None
-            image_path = _resolve_ref_image(ref, [Path(path) for path in project.image_paths])
-            if image_path is None:
-                return JSONResponse(
-                    status_code=409,
-                    content={"detail": "reviewed page image is unavailable for immutable export"},
-                )
-            frozen_pages.append(
-                freeze_export_page(
-                    page=page,
-                    image_path=image_path,
-                    page_index=ref.page_index,
-                    prefix=ref.prefix,
-                    blob_project_dir=project.project_root / ".pd-pages",
-                )
-            )
+        assert project is not None
+        outcome = _freeze_selected_page(
+            project_id=project_id,
+            ref=ref,
+            project=project,
+            project_state=project_state,
+            target_store=target_store,
+        )
+        if isinstance(outcome, JSONResponse):
+            return outcome
+        frozen_pages.append(outcome)
 
     job_id = runner.submit(
         "export",

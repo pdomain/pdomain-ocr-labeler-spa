@@ -236,6 +236,133 @@ async def test_handle_export_rejects_a_book_session_without_frozen_pages(
 
 
 @pytest.mark.asyncio
+async def test_handle_export_accepts_book_session_with_frozen_pages_without_reading_source_image(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REQ-1: a book session with verified frozen snapshots exports from BlobStore only."""
+    from datetime import UTC, datetime
+
+    from pdomain_book_tools.ocr.page import Page
+
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import freeze_export_page, handle_export
+    from pdomain_ocr_labeler_spa.core.jobs.runner import Job
+    from pdomain_ocr_labeler_spa.core.models import Project
+    from pdomain_ocr_labeler_spa.core.project_state import ProjectState
+
+    bbox = {
+        "top_left": {"x": 0, "y": 0},
+        "bottom_right": {"x": 20, "y": 20},
+        "is_normalized": False,
+    }
+    page = Page.from_dict(
+        {
+            "width": 20,
+            "height": 20,
+            "page_index": 0,
+            "bounding_box": bbox,
+            "items": [
+                {
+                    "type": "Block",
+                    "child_type": "BLOCKS",
+                    "bounding_box": bbox,
+                    "items": [
+                        {
+                            "type": "Block",
+                            "child_type": "WORDS",
+                            "bounding_box": bbox,
+                            "items": [
+                                {
+                                    "type": "Word",
+                                    "text": "hello",
+                                    "ground_truth_text": "hello",
+                                    "word_labels": ["validated"],
+                                    "bounding_box": bbox,
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    source_image = tmp_path / "source.png"
+    source_image.write_bytes(b"sealed-original-bytes")
+    snapshot = freeze_export_page(
+        page=page,
+        image_path=source_image,
+        page_index=0,
+        prefix="book_000",
+        blob_project_dir=tmp_path / ".pd-pages",
+    )
+    # Remove the original source image so handle_export can only succeed via BlobStore.
+    source_image.unlink()
+
+    monkeypatch.setattr(ProjectState, "has_book_labeling_session", property(lambda _self: True))
+    state = ProjectState()
+    state.set_loaded_project(
+        Project(
+            project_id="book",
+            project_root=tmp_path,
+            image_paths=[source_image],
+            ground_truth_map={},
+            total_pages=1,
+        )
+    )
+    runner, _settings = _make_runner_with_settings(tmp_path)
+    runner.context["project_state"] = state
+    job = Job(
+        job_id="book-export-frozen",
+        job_type="export",
+        project_id="book",
+        payload={"scope": "current", "page_index": 0, "frozen_pages": [snapshot]},
+        created_at=datetime.now(UTC),
+    )
+    runner._jobs["book-export-frozen"] = job
+
+    seen_image_bytes: list[bytes] = []
+
+    def fake_export_page(_page: object, image_path: Path, *_args: object, **_kwargs: object) -> None:
+        seen_image_bytes.append(image_path.read_bytes())
+
+    with patch(
+        "pdomain_ocr_labeler_spa.core.jobs.handlers.export._export_page", side_effect=fake_export_page
+    ):
+        await handle_export(runner, job)
+
+    assert seen_image_bytes == [b"sealed-original-bytes"]
+    assert runner._jobs["book-export-frozen"].result["words_exported_detection"] == 1
+
+
+def test_freeze_export_page_rejects_mismatched_expected_image_sha256(tmp_path: Path) -> None:
+    """REQ-1: freeze_export_page refuses image bytes whose hash disagrees with the bundle pin."""
+    from pdomain_book_tools.ocr.page import Page
+
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import freeze_export_page
+
+    bbox = {
+        "top_left": {"x": 0, "y": 0},
+        "bottom_right": {"x": 10, "y": 10},
+        "is_normalized": False,
+    }
+    page = Page.from_dict({"width": 10, "height": 10, "page_index": 0, "bounding_box": bbox, "items": []})
+    image_path = tmp_path / "page.png"
+    image_path.write_bytes(b"actual-bytes")
+    blob_dir = tmp_path / ".pd-pages"
+
+    with pytest.raises(ValueError, match="verified bundle pin"):
+        freeze_export_page(
+            page=page,
+            image_path=image_path,
+            page_index=0,
+            prefix="page_000",
+            blob_project_dir=blob_dir,
+            expected_image_sha256="0" * 64,
+        )
+    assert not (blob_dir / "blobs").exists()
+
+
+@pytest.mark.asyncio
 async def test_handle_export_style_subfolder(tmp_path: Path) -> None:
     """Style filter produces correct subfolder name."""
     data_root = tmp_path / "data"

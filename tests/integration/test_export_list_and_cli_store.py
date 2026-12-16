@@ -14,13 +14,25 @@ from PIL import Image
 
 from pdomain_ocr_labeler_spa.adapters.ocr.local_doctr import _ingest_ocr_result
 from pdomain_ocr_labeler_spa.api._page_content import load_page_from_store
+from pdomain_ocr_labeler_spa.api.typography import (
+    TYPOGRAPHY_TAXONOMY,
+    TypographyCorrectionBatchRequest,
+    append_typography_corrections_batch,
+)
 from pdomain_ocr_labeler_spa.bootstrap import build_app
 from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _write_export_manifest
-from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import _run_export
-from pdomain_ocr_labeler_spa.core.models import Project
-from pdomain_ocr_labeler_spa.core.page_state import save_page_content_to_store
+from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import ExportGateError, _run_export
+from pdomain_ocr_labeler_spa.core.models import PageSource, Project
+from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, save_page_content_to_store
+from pdomain_ocr_labeler_spa.core.persistence.book_labeling_manifest import (
+    load_book_labeling_manifest_directory,
+)
+from pdomain_ocr_labeler_spa.core.persistence.book_labeling_session import BookLabelingSession
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
+from pdomain_ocr_labeler_spa.core.project_state import PageState, ProjectState
+from pdomain_ocr_labeler_spa.core.typography_review import ImportedTextBinding, ImportedTextValidationLog
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.unit.core.persistence.test_book_labeling_session import _write_book
 
 
 def _bbox(x0: int, y0: int, x1: int, y1: int) -> dict[str, object]:
@@ -82,8 +94,10 @@ def _make_settings(tmp_path: Path, *, data_root: Path, projects_root: Path) -> S
     )
 
 
-def _seed_store_saved_page(project_dir: Path, project: Project) -> None:
-    """OCR-ingest page 0 then save fully-validated content (SPA save path)."""
+def _seed_store_saved_page(
+    project_dir: Path, project: Project, *, with_typography_review: bool = True
+) -> None:
+    """OCR-ingest page 0 then save fully-validated content (and optional 9-label typography review)."""
     store = LabelerPageStore(project_dir=project_dir)
     try:
         page = _make_page()
@@ -103,8 +117,29 @@ def _seed_store_saved_page(project_dir: Path, project: Project) -> None:
                 labels.append("validated")
             w.word_labels = labels
         save_page_content_to_store(page_id=page_id, page=loaded, store=store)
+        if with_typography_review:
+            state = ProjectState()
+            state.set_loaded_project(project)
+            state.set_page_state(
+                0,
+                state.get_page_state(0) or _page_state_with_page(page_index=0, page=loaded),
+            )
+            batch_resp = append_typography_corrections_batch(
+                project.project_id,
+                0,
+                TypographyCorrectionBatchRequest(mark_remaining_regular=True),
+                state=state,
+            )
+            assert batch_resp.review.complete is True
     finally:
         store.close()
+
+
+def _page_state_with_page(*, page_index: int, page: Page) -> PageState:
+    return PageState(
+        page_index=page_index,
+        page_record=PageLoadOutcome(page_index=page_index, source=PageSource.FILESYSTEM, payload=page),
+    )
 
 
 @pytest.mark.integration
@@ -230,3 +265,220 @@ def test_cli_export_store_first_non_zero_pages(tmp_path: Path) -> None:
     data = json.loads(manifest.read_text(encoding="utf-8"))
     assert "book1" in data.get("projects", {})
     assert data["projects"]["book1"]["page_count"] >= 1
+    assert data["projects"]["book1"]["tasks"]["detection"]["item_count"] == 2
+    assert data["projects"]["book1"]["tasks"]["recognition"]["item_count"] == 2
+
+
+@pytest.mark.integration
+def test_cli_export_blocks_unreviewed_typography_in_store_project(tmp_path: Path) -> None:
+    """REQ-5: CLI export refuses text-validated pages whose 9-label typography review is incomplete."""
+    project_dir = tmp_path / "book_unreviewed"
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    _write_real_png(project_dir / "001.png")
+
+    project = Project(
+        project_id="book_unreviewed",
+        project_root=project_dir,
+        image_paths=[project_dir / "001.png"],
+        ground_truth_map={},
+        total_pages=1,
+    )
+    _seed_store_saved_page(project_dir, project, with_typography_review=False)
+
+    with pytest.raises(ExportGateError, match="text and typography review must be complete before export"):
+        asyncio.run(
+            _run_export(
+                data_root=data_root,
+                project_id="book_unreviewed",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+                project_root=project_dir,
+            )
+        )
+
+    assert not (data_root / "doctr-export" / "book_unreviewed").exists()
+    assert not (data_root / "doctr-export" / "manifest.json").exists()
+
+
+def _seed_book_manifest_page(book_root: Path, project: Project) -> None:
+    """Seed one validated OCR page into LabelerPageStore for a prepared book."""
+    state = ProjectState()
+    state.set_loaded_project(
+        project, book_labeling_session=BookLabelingSession(load_book_labeling_manifest_directory(book_root))
+    )
+    store = LabelerPageStore(project_dir=book_root)
+    try:
+        lease = state.open_labeling_page(0)
+        assert lease is not None
+        try:
+            image_bytes = Path(f"/proc/self/fd/{lease.image_descriptor}").read_bytes()
+            bbox = {
+                "top_left": {"x": 0, "y": 0},
+                "bottom_right": {"x": 1, "y": 1},
+                "is_normalized": False,
+            }
+            page = Page.from_dict(
+                {
+                    "width": 1,
+                    "height": 1,
+                    "page_index": 0,
+                    "bounding_box": bbox,
+                    "items": [
+                        {
+                            "type": "Block",
+                            "child_type": "BLOCKS",
+                            "bounding_box": bbox,
+                            "items": [
+                                {
+                                    "type": "Block",
+                                    "child_type": "WORDS",
+                                    "bounding_box": bbox,
+                                    "items": [
+                                        {
+                                            "type": "Word",
+                                            "text": "x",
+                                            "ground_truth_text": "x",
+                                            "word_labels": ["validated"],
+                                            "bounding_box": bbox,
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+            agg = _ingest_ocr_result(
+                page=page, image_bytes=image_bytes, page_index=0, store=store, project=project
+            )
+            loaded = load_page_from_store(store, agg.record.page_id)
+            assert loaded is not None
+            for word in loaded.words:
+                word.word_labels = ["validated"]
+            save_page_content_to_store(page_id=agg.record.page_id, page=loaded, store=store)
+        finally:
+            lease.close()
+    finally:
+        store.close()
+        state.clear()
+
+
+def _review_book_manifest_page(book_root: Path, project: Project) -> None:
+    """Complete imported text validation and 9-label typography review on page 0."""
+    review_state = ProjectState()
+    review_state.set_loaded_project(
+        project, book_labeling_session=BookLabelingSession(load_book_labeling_manifest_directory(book_root))
+    )
+    try:
+        lease = review_state.open_labeling_page(0)
+        assert lease is not None
+        try:
+            with review_state.bind_labeling_page(0, lease):
+                bundle = lease.bundle
+                assert bundle.bundle_id is not None
+                text_log = ImportedTextValidationLog(book_root, corpus_root=book_root.parent)
+                for word in bundle.words:
+                    binding = ImportedTextBinding(
+                        bundle_id=bundle.bundle_id,
+                        page_id=bundle.page_id,
+                        page_sha256=bundle.page_sha256,
+                        page_head_sha256=bundle.page_head_sha256,
+                        word_id=word.word_id,
+                        text=word.text,
+                        text_sha256=word.text_sha256,
+                    )
+                    head = text_log.head(binding)
+                    _ = text_log.append(binding, validated=True, expected_head=head.head_token)
+                batch = append_typography_corrections_batch(
+                    project.project_id,
+                    0,
+                    TypographyCorrectionBatchRequest(mark_remaining_regular=True),
+                    state=review_state,
+                )
+                assert batch.review.complete is True
+        finally:
+            lease.close()
+    finally:
+        review_state.clear()
+
+
+@pytest.mark.integration
+def test_cli_export_book_manifest_enforces_sealed_lease_and_typography_gate(tmp_path: Path) -> None:
+    """REQ-1 + REQ-5: CLI export supports book-labeling-manifest via sealed leases and typography gate."""
+    book_root = tmp_path / "projectIDcli"
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    manifest = _write_book(book_root, page_count=2, valid_images=True, taxonomy=TYPOGRAPHY_TAXONOMY)
+    project_id = manifest.book_id.split(":")[-1]
+    project = Project(
+        project_id=project_id,
+        project_root=book_root,
+        image_paths=[
+            book_root / Path(page.materialization_relative_path) / "image.png" for page in manifest.pages
+        ],
+        ground_truth_map={},
+        source_lib="pdomain-book-labeling-manifest",
+        total_pages=len(manifest.pages),
+    )
+    _seed_book_manifest_page(book_root, project)
+
+    # Blocked before typography review completes.
+    with pytest.raises(ExportGateError, match="text and typography review must be complete before export"):
+        asyncio.run(
+            _run_export(
+                data_root=data_root,
+                project_id=project_id,
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=0,
+                project_root=book_root,
+            )
+        )
+
+    _review_book_manifest_page(book_root, project)
+
+    # Happy path: exports via sealed lease frozen into BlobStore.
+    count = asyncio.run(
+        _run_export(
+            data_root=data_root,
+            project_id=project_id,
+            style_filters=[],
+            component_filter=None,
+            detection_only=False,
+            recognition_only=False,
+            classification=False,
+            page_index=0,
+            project_root=book_root,
+        )
+    )
+    assert count == 1
+    export_dir = data_root / "doctr-export" / project_id / "all"
+    assert (export_dir / "detection" / "labels.json").is_file()
+    assert (export_dir / "recognition" / "labels.json").is_file()
+
+    # Tampered page materialization is refused by CLI export.
+    (book_root / manifest.pages[0].materialization_relative_path / "materialization.json").write_bytes(
+        b"{}\n"
+    )
+    with pytest.raises(ExportGateError, match="invalid_labeling_page"):
+        asyncio.run(
+            _run_export(
+                data_root=data_root,
+                project_id=project_id,
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=0,
+                project_root=book_root,
+            )
+        )

@@ -283,6 +283,208 @@ class TestRunExport:
         output_roots = mock_export.call_args.args[2]
         assert set(output_roots) == {"italics", "bold"}
 
+    @pytest.mark.asyncio
+    async def test_rejects_unsafe_filters_and_contradictory_flags(self, tmp_path: Path) -> None:
+        """REQ-5: _run_export enforces the same filter and flag validation as api/export.py."""
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import _run_export
+
+        with pytest.raises(ValueError, match="style filter"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=["../escape"],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+            )
+
+        with pytest.raises(ValueError, match="component_filter"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=[],
+                component_filter="../escape",
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+            )
+
+        with pytest.raises(ValueError, match="cannot both be True"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=[],
+                component_filter=None,
+                detection_only=True,
+                recognition_only=True,
+                classification=False,
+                page_index=None,
+            )
+
+        with pytest.raises(ValueError, match="style filter"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=["italics\n"],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+            )
+
+        with pytest.raises(ValueError, match="non-negative"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=-1,
+            )
+
+    @pytest.mark.asyncio
+    async def test_rejects_tampered_symlink_book_manifest(self, tmp_path: Path) -> None:
+        """REQ-5: a broken symlink at book-labeling-manifest.json is rejected rather than bypassed."""
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import ExportGateError, _run_export
+
+        project_dir = tmp_path / "tampered_book"
+        project_dir.mkdir()
+        (project_dir / "book-labeling-manifest.json").symlink_to(tmp_path / "nonexistent.json")
+
+        with pytest.raises(ExportGateError, match="invalid_labeling_page"):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="tampered_book",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+                project_root=project_dir,
+            )
+
+    @pytest.mark.asyncio
+    async def test_sparse_legacy_page_resolves_sibling_image_slot(self, tmp_path: Path) -> None:
+        """REQ-5: sparse legacy page indices resolve their sibling image instead of Path('.')."""
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import _run_export
+
+        labeled_dir = tmp_path / "labeled-projects" / "sparse"
+        labeled_dir.mkdir(parents=True)
+        page_file = labeled_dir / "sparse_005.json"
+        page_file.write_text("{}", encoding="utf-8")
+        image_path = labeled_dir / "sparse_005.png"
+        image_path.write_bytes(b"\x89PNG\r\n")
+
+        mock_page = MagicMock()
+        mock_page.words = []
+
+        with (
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._load_page_from_envelope_file",
+                return_value=mock_page,
+            ),
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._page_is_validated",
+                return_value=True,
+            ),
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._export_page",
+            ) as mock_export,
+        ):
+            count = await _run_export(
+                data_root=tmp_path,
+                project_id="sparse",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=5,
+            )
+
+        assert count == 1
+        mock_export.assert_called_once()
+        assert mock_export.call_args.args[1] == image_path
+
+    @pytest.mark.asyncio
+    async def test_rejects_unindexed_validated_legacy_page(self, tmp_path: Path) -> None:
+        """REQ-5: unindexed validated legacy pages cannot bypass typography review in CLI."""
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export import ExportPageRef
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import ExportGateError, _run_export
+
+        legacy_file = tmp_path / "legacy.json"
+        legacy_file.write_text("{}", encoding="utf-8")
+        mock_page = MagicMock()
+        mock_page.words = []
+
+        with (
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export.resolve_export_page_refs",
+                return_value=[ExportPageRef(page_index=-1, prefix="legacy", json_path=legacy_file)],
+            ),
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export.load_export_page",
+                return_value=mock_page,
+            ),
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._page_is_validated",
+                return_value=True,
+            ),
+            pytest.raises(ExportGateError, match="Unindexed validated pages"),
+        ):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=None,
+            )
+
+    @pytest.mark.asyncio
+    async def test_single_page_requires_persisted_and_validated_page(self, tmp_path: Path) -> None:
+        """REQ-5: --page-index enforces text validation just like api/export.py scope='current'."""
+        from pdomain_ocr_labeler_spa.core.jobs.handlers.export_cli import ExportGateError, _run_export
+
+        labeled_dir = tmp_path / "labeled-projects" / "proj1"
+        labeled_dir.mkdir(parents=True)
+        page_file = labeled_dir / "proj1_000.json"
+        page_file.write_text("{}", encoding="utf-8")
+        (labeled_dir / "proj1_000.png").write_bytes(b"\x89PNG\r\n")
+        mock_page = MagicMock()
+        mock_page.words = [MagicMock(word_labels=[])]
+
+        with (
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._load_page_from_envelope_file",
+                return_value=mock_page,
+            ),
+            patch(
+                "pdomain_ocr_labeler_spa.core.jobs.handlers.export._scan_labeled_pages",
+                return_value=[page_file],
+            ),
+            pytest.raises(ExportGateError, match="current page must be persisted and text-validated"),
+        ):
+            await _run_export(
+                data_root=tmp_path,
+                project_id="proj1",
+                style_filters=[],
+                component_filter=None,
+                detection_only=False,
+                recognition_only=False,
+                classification=False,
+                page_index=0,
+            )
+
 
 class TestConsoleScriptRegistration:
     """Verify the console script is registered in pyproject.toml."""

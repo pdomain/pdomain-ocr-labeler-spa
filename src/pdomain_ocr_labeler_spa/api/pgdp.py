@@ -6,7 +6,7 @@ from typing import Annotated, ClassVar
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
 
 from ..adapters.source_data import SourceDataBridge, SourceDataError
 from ..core.jobs.runner import JobRunner, RequestIdConflictError
@@ -15,12 +15,29 @@ from .dependencies import get_job_runner
 
 router = APIRouter(prefix="/api/pgdp", tags=["pgdp"])
 
+# Supports whole-book PGDP preparation (books routinely span hundreds to
+# thousands of pages) while retaining an explicit request-size bound.
+MAX_PREPARE_PAGE_KEYS = 10_000
+
 
 class PrepareRequest(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
     project_id: str = Field(min_length=1, max_length=200)
-    page_keys: list[str] = Field(min_length=1, max_length=100)
+    page_keys: list[str] = Field(default_factory=list, max_length=MAX_PREPARE_PAGE_KEYS)
+    all_pages: bool = False
     request_id: str = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _validate_page_selection(self) -> PrepareRequest:
+        if self.all_pages:
+            if self.page_keys:
+                raise ValueError("page_keys must be empty when all_pages is true")
+            return self
+        if not self.page_keys:
+            raise ValueError("page_keys must contain at least one page key unless all_pages is true")
+        if any(not key.strip() for key in self.page_keys):
+            raise ValueError("page_keys must not contain empty strings")
+        return self
 
 
 class ProjectSummary(BaseModel):
@@ -141,7 +158,11 @@ def prepare(
     except SourceDataError as exc:
         return source_error(exc)
     try:
-        payload: dict[str, JsonValue] = {"project_id": body.project_id, "page_keys": list(body.page_keys)}
+        payload: dict[str, JsonValue] = (
+            {"project_id": body.project_id, "all_pages": True}
+            if body.all_pages
+            else {"project_id": body.project_id, "page_keys": list(body.page_keys)}
+        )
         job_id = runner.submit_idempotent(
             "prepare_pgdp",
             request_id=body.request_id,

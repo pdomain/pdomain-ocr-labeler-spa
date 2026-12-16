@@ -66,8 +66,10 @@ its ``word_labels`` list.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -92,6 +94,20 @@ if TYPE_CHECKING:
     from ..runner import Job, JobRunner
 
 log = logging.getLogger(__name__)
+
+# Allowlist for export style/component labels (F-001 path-traversal guard).
+# Starts with alphanumeric; remaining chars may be alphanumeric, space, hyphen,
+# or underscore; max 63 chars total. Anchored with \Z to reject trailing \n.
+# Shared by api/export.py and export_cli.py.
+SAFE_EXPORT_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _\-]{0,62}\Z")
+
+
+def validate_export_label(label: object, *, field_name: str) -> str:
+    """Validate one style or component filter label against the F-001 allowlist."""
+    if not isinstance(label, str) or not SAFE_EXPORT_LABEL_RE.match(label):
+        raise ValueError(f"Invalid {field_name} {label!r}: must match {SAFE_EXPORT_LABEL_RE.pattern}")
+    return label
+
 
 # ---------------------------------------------------------------------------
 # WordFilter (mirrors legacy pd_ocr_labeler.operations.export.doctr_export)
@@ -172,6 +188,7 @@ def freeze_export_page(
     page_index: int,
     prefix: str,
     blob_project_dir: Path,
+    expected_image_sha256: str | None = None,
 ) -> dict[str, object]:
     """Persist content-addressed page and image bytes for one reviewed export head."""
     from pdomain_ops.blob_store import BlobStore
@@ -180,6 +197,11 @@ def freeze_export_page(
         snapshot_page_content(page), ensure_ascii=False, sort_keys=True, separators=(",", ":")
     ).encode()
     image_payload = image_path.read_bytes()
+    if (
+        expected_image_sha256 is not None
+        and hashlib.sha256(image_payload).hexdigest() != expected_image_sha256
+    ):
+        raise ValueError("frozen export image hash does not match verified bundle pin")
     blobs = BlobStore(blob_project_dir)
     page_sha256 = blobs.write(page_payload)
     image_sha256 = blobs.write(image_payload)
@@ -1021,6 +1043,65 @@ def _build_task_stats(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_export_sources(
+    *,
+    data_root: Path,
+    project_id: str,
+    scope: str,
+    page_index: int | None,
+    frozen_pages: object,
+    store: Any,
+    project_state: object,
+) -> tuple[list[tuple[ExportPageRef, Path, Any]], Any]:
+    """Resolve pages to export, enforcing frozen snapshots for book sessions."""
+    loaded_project = getattr(project_state, "loaded_project", None) if project_state else None
+    image_paths: list[Path] = []
+    if loaded_project is not None and loaded_project.project_id == project_id:
+        if isinstance(project_state, ProjectState) and project_state.has_book_labeling_session:
+            if not isinstance(frozen_pages, list):
+                raise RuntimeError("export: immutable book source pages require frozen snapshots")
+        else:
+            image_paths = [Path(p) for p in loaded_project.image_paths]
+    else:
+        store = None
+
+    pages_to_export: list[tuple[ExportPageRef, Path, Any]] = []
+    if isinstance(frozen_pages, list):
+        for raw_snapshot in frozen_pages:
+            if not isinstance(raw_snapshot, dict):
+                raise ValueError("invalid frozen export snapshot")
+            page, image_path = load_frozen_export_page(raw_snapshot)
+            pages_to_export.append(
+                (
+                    ExportPageRef(
+                        page_index=int(raw_snapshot["page_index"]),
+                        prefix=str(raw_snapshot["prefix"]),
+                    ),
+                    image_path,
+                    page,
+                )
+            )
+        return pages_to_export, store
+
+    refs = resolve_export_page_refs(
+        data_root,
+        project_id,
+        store,
+        page_index=page_index if scope == "current" else None,
+    )
+    for ref in refs:
+        img = _resolve_ref_image(ref, image_paths)
+        if img is not None:
+            pages_to_export.append((ref, img, None))
+        else:
+            log.warning(
+                "export: no image resolvable for page_index=%d (prefix=%s) — skipping",
+                ref.page_index,
+                ref.prefix,
+            )
+    return pages_to_export, store
+
+
 async def handle_export(runner: JobRunner, job: Job) -> None:
     """Async export handler — registered as ``_HANDLERS["export"]``.
 
@@ -1059,50 +1140,15 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
     # The runner context's page_store belongs to the *loaded* project; only
     # trust it (and the loaded project's image paths) when the ids match —
     # otherwise an export for project A would read project B's store.
-    store = runner.context.get("page_store")
-    project_state = runner.context.get("project_state")
-    loaded_project = getattr(project_state, "loaded_project", None) if project_state else None
-    image_paths: list[Path] = []
-    if loaded_project is not None and loaded_project.project_id == project_id:
-        if isinstance(project_state, ProjectState) and project_state.has_book_labeling_session:
-            raise RuntimeError("export: immutable book source pages are unsupported")
-        image_paths = [Path(p) for p in loaded_project.image_paths]
-    else:
-        store = None
-
-    pages_to_export: list[tuple[ExportPageRef, Path, Any]] = []
-    if isinstance(frozen_pages, list):
-        for raw_snapshot in frozen_pages:
-            if not isinstance(raw_snapshot, dict):
-                raise ValueError("invalid frozen export snapshot")
-            page, image_path = load_frozen_export_page(raw_snapshot)
-            pages_to_export.append(
-                (
-                    ExportPageRef(
-                        page_index=int(raw_snapshot["page_index"]),
-                        prefix=str(raw_snapshot["prefix"]),
-                    ),
-                    image_path,
-                    page,
-                )
-            )
-    else:
-        refs = resolve_export_page_refs(
-            data_root,
-            project_id,
-            store,
-            page_index=page_index if scope == "current" else None,
-        )
-        for ref in refs:
-            img = _resolve_ref_image(ref, image_paths)
-            if img is not None:
-                pages_to_export.append((ref, img, None))
-            else:
-                log.warning(
-                    "export: no image resolvable for page_index=%d (prefix=%s) — skipping",
-                    ref.page_index,
-                    ref.prefix,
-                )
+    pages_to_export, store = _resolve_export_sources(
+        data_root=data_root,
+        project_id=project_id,
+        scope=scope,
+        page_index=page_index,
+        frozen_pages=frozen_pages,
+        store=runner.context.get("page_store"),
+        project_state=runner.context.get("project_state"),
+    )
 
     total_pages = len(pages_to_export)
 
@@ -1243,10 +1289,12 @@ async def handle_export(runner: JobRunner, job: Job) -> None:
 
 
 __all__ = [
+    "SAFE_EXPORT_LABEL_RE",
     "ExportPageRef",
     "WordFilter",
     "export_output_dir",
     "handle_export",
     "load_export_page",
     "resolve_export_page_refs",
+    "validate_export_label",
 ]
