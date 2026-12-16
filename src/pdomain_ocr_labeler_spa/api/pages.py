@@ -2828,6 +2828,397 @@ def get_page_image(
     )
 
 
+def _crop_error(status_code: int, error: str, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=ApiError(error=error, message=message).model_dump(),
+    )
+
+
+def _parse_crop_bbox(raw: str) -> tuple[int, int, int, int] | None:
+    """Parse ``"x,y,width,height"`` into ``(left, top, right, bottom)`` pixel coords."""
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        x, y, width, height = (int(part) for part in parts)
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return (x, y, x + width, y + height)
+
+
+def _bbox_obj_to_ltrb(
+    bbox_obj: object,
+    *,
+    page_width: int,
+    page_height: int,
+) -> tuple[int, int, int, int]:
+    from ..core.page_to_line_matches import _bbox_to_model
+
+    bb = _bbox_to_model(bbox_obj, page_width=page_width, page_height=page_height)
+    return (bb.x, bb.y, bb.x + bb.width, bb.y + bb.height)
+
+
+def _find_word_by_stable_id(
+    page: Page,
+    *,
+    project_id: str,
+    logical_page_id: str,
+    word_id: str,
+    bundle_word_ids: tuple[str, ...] | None = None,
+) -> object | None:
+    from ..core.typography_review import stable_word_id
+    from ..core.word_identity import identity_reading_order
+
+    lines = getattr(page, "lines", None) or []
+    flat_words: list[object] = [word for line in lines for word in getattr(line, "words", None) or []]
+    if bundle_word_ids is not None:
+        for seq_idx, b_wid in enumerate(bundle_word_ids):
+            if b_wid == word_id and seq_idx < len(flat_words):
+                return flat_words[seq_idx]
+    for seq_idx, word in enumerate(flat_words):
+        ro = identity_reading_order(word, seq_idx)
+        ocr_text = getattr(word, "text", "") or ""
+        if (
+            stable_word_id(
+                project_id=project_id,
+                page_id=logical_page_id,
+                reading_order=ro,
+                text=ocr_text,
+            )
+            == word_id
+        ):
+            return word
+        gt_text = getattr(word, "ground_truth_text", "") or ""
+        if (
+            gt_text
+            and gt_text != ocr_text
+            and stable_word_id(
+                project_id=project_id,
+                page_id=logical_page_id,
+                reading_order=seq_idx,
+                text=gt_text,
+            )
+            == word_id
+        ):
+            return word
+    return None
+
+
+def _resolve_line_crop_box(
+    page: Page,
+    *,
+    line_index: int,
+    img_width: int,
+    img_height: int,
+) -> tuple[int, int, int, int] | JSONResponse:
+    lines = getattr(page, "lines", None) or []
+    if line_index < 0 or line_index >= len(lines):
+        return _crop_error(404, "line_not_found", f"line {line_index} not found")
+    line = lines[line_index]
+    line_bbox = getattr(line, "bounding_box", None)
+    if line_bbox is not None:
+        return _bbox_obj_to_ltrb(line_bbox, page_width=img_width, page_height=img_height)
+    word_boxes = [
+        _bbox_obj_to_ltrb(wb, page_width=img_width, page_height=img_height)
+        for word in getattr(line, "words", None) or []
+        if (wb := getattr(word, "bounding_box", None)) is not None
+    ]
+    if not word_boxes:
+        return _crop_error(422, "crop_bbox_missing", f"line {line_index} has no bounding box")
+    return (
+        min(b[0] for b in word_boxes),
+        min(b[1] for b in word_boxes),
+        max(b[2] for b in word_boxes),
+        max(b[3] for b in word_boxes),
+    )
+
+
+def _resolve_word_crop_box(
+    page: Page,
+    *,
+    line_index: int,
+    word_index: int,
+    img_width: int,
+    img_height: int,
+) -> tuple[int, int, int, int] | JSONResponse:
+    lines = getattr(page, "lines", None) or []
+    if line_index < 0 or line_index >= len(lines):
+        return _crop_error(404, "word_not_found", f"word ({line_index}, {word_index}) not found")
+    words = getattr(lines[line_index], "words", None) or []
+    if word_index < 0 or word_index >= len(words):
+        return _crop_error(404, "word_not_found", f"word ({line_index}, {word_index}) not found")
+    word_bbox = getattr(words[word_index], "bounding_box", None)
+    if word_bbox is None:
+        return _crop_error(
+            422,
+            "crop_bbox_missing",
+            f"word ({line_index}, {word_index}) has no bounding box",
+        )
+    return _bbox_obj_to_ltrb(word_bbox, page_width=img_width, page_height=img_height)
+
+
+def _resolve_region_crop_box(
+    page: Page,
+    *,
+    region_id: str,
+    img_width: int,
+    img_height: int,
+) -> tuple[int, int, int, int] | JSONResponse:
+    from ..core.regions.block_adapter import find_region_block
+    from ..core.regions.coordinates import bounding_box_to_pixels
+
+    block = find_region_block(page, region_id) if hasattr(page, "items") else None
+    if block is None:
+        return _crop_error(404, "region_not_found", f"region {region_id!r} not found")
+    if block.bounding_box is None:
+        return _crop_error(422, "crop_bbox_missing", f"region {region_id!r} has no bounding box")
+    return bounding_box_to_pixels(block.bounding_box, page_width=img_width, page_height=img_height)
+
+
+def _select_crop_target_box(
+    *,
+    project_id: str,
+    page_index: int,
+    project_state: ProjectState,
+    line_index: int | None,
+    word_index: int | None,
+    word_id: str | None,
+    region_id: str | None,
+    bbox: str | None,
+    img_width: int,
+    img_height: int,
+) -> tuple[int, int, int, int] | JSONResponse:
+    if word_index is not None and line_index is None:
+        return _crop_error(400, "invalid_crop_target", "word_index requires line_index")
+    selected_count = sum(
+        1
+        for flag in (
+            line_index is not None,
+            word_id is not None,
+            region_id is not None,
+            bbox is not None,
+        )
+        if flag
+    )
+    if selected_count != 1:
+        return _crop_error(
+            400,
+            "invalid_crop_target",
+            "specify exactly one crop target: "
+            "line_index (+ optional word_index), word_id, region_id, or bbox",
+        )
+    if bbox is not None:
+        parsed = _parse_crop_bbox(bbox)
+        if parsed is None:
+            return _crop_error(
+                400,
+                "invalid_bbox",
+                "bbox must be four comma-separated integers 'x,y,width,height' "
+                "with positive width and height",
+            )
+        return parsed
+
+    pstate = project_state.get_page_state(page_index)
+    page = _resolve_page_object_for_pages(pstate)
+    if pstate is None or page is None:
+        return _page_not_loaded(page_index)
+
+    with project_state.get_page_lock(page_index):
+        if line_index is not None and word_index is not None:
+            return _resolve_word_crop_box(
+                page,
+                line_index=line_index,
+                word_index=word_index,
+                img_width=img_width,
+                img_height=img_height,
+            )
+        if line_index is not None:
+            return _resolve_line_crop_box(
+                page,
+                line_index=line_index,
+                img_width=img_width,
+                img_height=img_height,
+            )
+        if word_id is not None:
+            from ..core.typography_review import stable_page_id as _stable_page_id
+
+            bundle = project_state.labeling_bundle
+            logical_page_id = (
+                bundle.page_id
+                if bundle is not None
+                else (
+                    str(pstate.logical_page_id)
+                    if pstate.logical_page_id is not None
+                    else _stable_page_id(project_id=project_id, page_index=page_index)
+                )
+            )
+            word = _find_word_by_stable_id(
+                page,
+                project_id=project_id,
+                logical_page_id=logical_page_id,
+                word_id=word_id,
+                bundle_word_ids=(tuple(w.word_id for w in bundle.words) if bundle is not None else None),
+            )
+            if word is None:
+                return _crop_error(404, "word_not_found", f"word_id {word_id!r} not found")
+            word_bbox = getattr(word, "bounding_box", None)
+            if word_bbox is None:
+                return _crop_error(422, "crop_bbox_missing", f"word_id {word_id!r} has no bounding box")
+            return _bbox_obj_to_ltrb(word_bbox, page_width=img_width, page_height=img_height)
+        assert region_id is not None
+        return _resolve_region_crop_box(
+            page,
+            region_id=region_id,
+            img_width=img_width,
+            img_height=img_height,
+        )
+
+
+class PageCropQuery(BaseModel):
+    """Query parameters for ``GET /api/projects/{id}/pages/{idx}/crop``."""
+
+    line_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="0-based line index (line crop, or word crop with word_index).",
+    )
+    word_index: int | None = Field(
+        default=None,
+        ge=0,
+        description="0-based word index within line_index.",
+    )
+    word_id: str | None = Field(default=None, description="Stable word identifier on this page.")
+    region_id: str | None = Field(default=None, description="Confirmed region identifier on this page.")
+    bbox: str | None = Field(default=None, description="Explicit source-pixel box 'x,y,width,height'.")
+    padding: int = Field(
+        default=0,
+        ge=0,
+        le=500,
+        description="Symmetric pixel padding clamped to page bounds.",
+    )
+    format: Literal["jpeg", "png"] = Field(default="jpeg", description="Output image format.")
+    w: int | None = Field(default=None, ge=1, le=8000, description="Optional target width in pixels.")
+
+
+@router.get(
+    "/{page_index}/crop",
+    response_class=Response,
+    response_model=None,  # binary JPEG/PNG — not expressible as Pydantic
+    operation_id="get_page_crop",
+    responses={
+        200: {
+            "content": {"image/jpeg": {}, "image/png": {}},
+            "description": "Cropped JPEG or PNG image of the requested word, line, region, or pixel bbox.",
+        },
+        400: {
+            "model": ApiError,
+            "description": "invalid_crop_target | invalid_bbox | page_not_loaded",
+        },
+        404: {
+            "model": ApiError,
+            "description": (
+                "project_not_found | page_not_found | image_not_found | "
+                "word_not_found | line_not_found | region_not_found"
+            ),
+        },
+        422: {
+            "model": ApiError,
+            "description": "image_corrupt | crop_bbox_missing",
+        },
+    },
+)
+def get_page_crop(
+    *,
+    project_id: str,
+    page_index: int,
+    params: Annotated[PageCropQuery, Query()],
+    project_state: ProjectState = Depends(get_project_state),
+) -> Response:
+    """``GET /api/projects/{id}/pages/{idx}/crop`` — serve a cropped page region.
+
+    Supports word (``line_index`` + ``word_index`` or ``word_id``), line
+    (``line_index``), confirmed region (``region_id``), or explicit pixel
+    bounding box (``bbox=x,y,width,height``) targets with symmetric ``padding``
+    clamped to source image bounds.
+    """
+    err = _check_project_and_page(project_id, page_index, project_state)
+    if err is not None:
+        return err
+
+    image_path = project_state.labeling_image_path(page_index)
+    try:
+        from PIL import Image  # lazy — PIL ships with pdomain-book-tools deps.
+
+        with Image.open(image_path) as img_raw:
+            img = img_raw.convert("RGB")
+    except FileNotFoundError as exc:
+        log.debug("get_page_crop: file not found %s: %s", image_path, exc)
+        return _crop_error(404, "image_not_found", f"page {page_index} image file not found")
+    except Exception as exc:
+        log.warning("get_page_crop: failed to read %s: %s", image_path, exc, exc_info=True)
+        return _crop_error(422, "image_corrupt", f"page {page_index} image unreadable ({type(exc).__name__})")
+
+    target = _select_crop_target_box(
+        project_id=project_id,
+        page_index=page_index,
+        project_state=project_state,
+        line_index=params.line_index,
+        word_index=params.word_index,
+        word_id=params.word_id,
+        region_id=params.region_id,
+        bbox=params.bbox,
+        img_width=img.width,
+        img_height=img.height,
+    )
+    if isinstance(target, JSONResponse):
+        return target
+
+    left = max(0, target[0] - params.padding)
+    top = max(0, target[1] - params.padding)
+    right = min(img.width, target[2] + params.padding)
+    bottom = min(img.height, target[3] + params.padding)
+    if left >= right or top >= bottom:
+        return _crop_error(
+            400,
+            "invalid_bbox",
+            f"crop box ({left}, {top}, {right}, {bottom}) is empty "
+            f"after clamping to {img.width}x{img.height}",
+        )
+
+    cropped = img.crop((left, top, right, bottom))
+    if params.w is not None and cropped.width != params.w:
+        new_h = max(1, int(cropped.height * params.w / cropped.width))
+        if new_h > 8000:
+            return _crop_error(
+                400,
+                "invalid_bbox",
+                f"requested width {params.w} produces height {new_h} exceeding 8000 px limit",
+            )
+        cropped = cropped.resize((params.w, new_h))
+
+    buf = io.BytesIO()
+    if params.format == "png":
+        cropped.save(buf, format="PNG")
+        media_type = "image/png"
+    else:
+        cropped.save(buf, format="JPEG", quality=90)
+        media_type = "image/jpeg"
+
+    return Response(
+        content=buf.getvalue(),
+        media_type=media_type,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Crop-Box": f"{left},{top},{right},{bottom}",
+            "X-Crop-Width": str(cropped.width),
+            "X-Crop-Height": str(cropped.height),
+        },
+    )
+
+
 class GlyphBulkMarkRequest(BaseModel):
     """``POST .../pages/{idx}/glyph-bulk-mark`` body — spec §6.2.
 
@@ -3014,6 +3405,7 @@ __all__ = [
     "_prefetch_adjacent_pages",
     "_render_plaintext",
     "_resolve_regions_and_proposals",
+    "get_page_crop",
     "get_page_image",
     "install_pages_router",
     "router",

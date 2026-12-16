@@ -8,8 +8,10 @@ from base64 import b64decode
 from binascii import Error as Base64Error
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
+from pdomain_book_contracts.annotation import ConfidenceTier, LabelSource
 from pdomain_book_tools.typography import (
     GRAPHEME_SEGMENTATION_VERSION,
     REVIEW_CONTRACT_VERSION,
@@ -50,6 +52,7 @@ from ..core.typography_review import (
     ImportedTextValidationLog,
     StaleImportedTextValidationError,
     StaleTypographyBindingError,
+    TypographyAppendEntry,
     TypographyBinding,
     TypographyCorrectionLog,
     TypographyJournalEnvelope,
@@ -221,6 +224,61 @@ class TypographyPageReviewResponse(BaseModel):
     total_words: int
     complete: bool
     heads: tuple[TypographyCorrection, ...]
+
+
+class TypographyBatchSpanInput(BaseModel):
+    """Concise span override inside ``POST .../typography/corrections-batch``."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    label: str
+    start: int | None = Field(default=None, ge=0)
+    end: int | None = Field(default=None, ge=1)
+    span_id: str | None = None
+    label_source: LabelSource = LabelSource.HUMAN
+    confidence_tier: ConfidenceTier = ConfidenceTier.GOLD
+    alignment_evidence_id: str | None = None
+    prediction_id: str | None = None
+
+
+class TypographyBatchOverrideItem(BaseModel):
+    """One per-word override inside ``POST .../typography/corrections-batch``."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    word_id: str
+    decision: CorrectionDecision = CorrectionDecision.APPROVED_EDIT
+    spans: tuple[TypographyBatchSpanInput, ...] = ()
+    label_states: dict[str, LabelState] | None = None
+    correction_id: str | None = None
+    metadata: TypographyReviewMetadata | None = None
+    source_evidence_ids: tuple[str, ...] = ("labeler-batch-review",)
+
+
+class TypographyCorrectionBatchRequest(BaseModel):
+    """Body for ``POST .../typography/corrections-batch``."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
+    overrides: tuple[TypographyBatchOverrideItem, ...] = ()
+    mark_remaining_regular: bool = False
+    skip_already_reviewed: bool = True
+    labeler_id: str = "local"
+    taxonomy_version: str | None = None
+    taxonomy_hash: str | None = None
+    grapheme_map_version: str | None = None
+    metadata: TypographyReviewMetadata | None = None
+
+
+class TypographyCorrectionBatchResponse(BaseModel):
+    """Summary plus refreshed page review state after a batch typography write."""
+
+    project_id: str
+    page_index: int
+    logical_page_id: str
+    applied_count: int
+    regular_marked_count: int
+    override_count: int
+    skipped_count: int
+    applied_word_ids: tuple[str, ...]
+    review: TypographyPageReviewResponse
 
 
 class TypographyWorklistWord(BaseModel):
@@ -1263,6 +1321,492 @@ def append_typography_correction(
         return _current_head(project, page_index, word_id, log, state)
 
 
+_REPLACEMENT_DECISIONS = frozenset(
+    {
+        CorrectionDecision.ACCEPT,
+        CorrectionDecision.APPROVED_EDIT,
+        CorrectionDecision.REVIEWED_REGULAR,
+    }
+)
+
+
+def _ordered_page_word_bindings(
+    project: Project,
+    page_index: int,
+    state: ProjectState,
+) -> list[tuple[str, str, TypographyBinding]]:
+    """Compute ``(canonical_word_id, text, initial_binding)`` once per page in reading order."""
+    bundle = state.labeling_bundle
+    if bundle is not None:
+        return [
+            (
+                word.word_id,
+                word.text,
+                TypographyBinding(
+                    page_sha256=bundle.page_sha256,
+                    image_sha256=bundle.image_sha256,
+                    text_sha256=word.text_sha256,
+                    page_head_sha256=bundle.page_head_sha256,
+                    word_revision=word.word_revision,
+                ),
+            )
+            for word in bundle.words
+        ]
+    logical_page_id = _logical_page_id(project, page_index, state)
+    image_sha = hashlib.sha256(state.labeling_image_path(page_index).read_bytes()).hexdigest()
+    page_sha = _canonical_hash(
+        {
+            "content": _current_page_content(project, page_index, state),
+            "image_sha256": image_sha,
+            "page_index": page_index,
+            "project_id": project.project_id,
+        }
+    )
+    page_head = _canonical_hash(
+        {
+            "logical_page": logical_page_id,
+            "page_sha256": page_sha,
+        }
+    )
+    page_words = _page_words(project, page_index, state)
+    identity_texts = _review_identity_texts(project, page_index, state)
+    content_texts = _review_words(project, page_index, state)
+    result: list[tuple[str, str, TypographyBinding]] = []
+    for index, identity_text in enumerate(identity_texts):
+        reading_order = (
+            index
+            if page_words is None or index >= len(page_words)
+            else identity_reading_order(page_words[index], index)
+        )
+        canonical_id = stable_word_id(
+            project_id=project.project_id,
+            page_id=logical_page_id,
+            reading_order=reading_order,
+            text=identity_text,
+        )
+        word_text = content_texts[index]
+        text_sha = hashlib.sha256(word_text.encode()).hexdigest()
+        result.append(
+            (
+                canonical_id,
+                word_text,
+                TypographyBinding(
+                    page_sha256=page_sha,
+                    image_sha256=image_sha,
+                    text_sha256=text_sha,
+                    page_head_sha256=page_head,
+                    word_revision=0,
+                ),
+            )
+        )
+    return result
+
+
+def _build_batch_spans(
+    spans: tuple[TypographyBatchSpanInput, ...],
+    *,
+    grapheme_count: int,
+    allowed_labels: set[str],
+) -> tuple[TypographySpan, ...]:
+    built: list[TypographySpan] = []
+    for index, span in enumerate(spans):
+        if span.label not in allowed_labels:
+            raise HTTPException(status_code=422, detail=f"unknown typography label: {span.label}")
+        start = 0 if span.start is None else span.start
+        end = grapheme_count if span.end is None else span.end
+        if grapheme_count == 0 or start < 0 or end > grapheme_count or start >= end:
+            raise HTTPException(
+                status_code=422,
+                detail=f"invalid typography span [{start}, {end}) for grapheme count {grapheme_count}",
+            )
+        built.append(
+            TypographySpan(
+                span_id=span.span_id or f"span-{index}",
+                label=span.label,
+                start=start,
+                end=end,
+                label_source=span.label_source,
+                confidence_tier=span.confidence_tier,
+                alignment_evidence_id=span.alignment_evidence_id or f"batch-{index}",
+                prediction_id=span.prediction_id,
+            )
+        )
+    return tuple(built)
+
+
+def _build_batch_replacement(
+    *,
+    stored_word_id: str,
+    text: str,
+    initial: TypographyBinding,
+    next_word_revision: int,
+    taxonomy: TypographyTaxonomy,
+    decision: CorrectionDecision,
+    spans: tuple[TypographyBatchSpanInput, ...],
+    label_states: dict[str, LabelState] | None,
+    source_evidence_ids: tuple[str, ...],
+    metadata: TypographyReviewMetadata | None,
+) -> WordTypography | None:
+    if decision not in _REPLACEMENT_DECISIONS:
+        if spans or label_states is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"decision {decision.value!r} cannot include spans or label_states",
+            )
+        return None
+    if decision is CorrectionDecision.REVIEWED_REGULAR and spans:
+        raise HTTPException(status_code=422, detail="reviewed_regular cannot carry style spans")
+    allowed_labels = set(taxonomy.label_values())
+    grapheme_count = len(split_graphemes(text))
+    built_spans = _build_batch_spans(spans, grapheme_count=grapheme_count, allowed_labels=allowed_labels)
+    if label_states is None:
+        positive_labels = {span.label for span in built_spans}
+        resolved_states = {
+            label.value: (LabelState.POSITIVE if label.value in positive_labels else LabelState.NEGATIVE)
+            for label in taxonomy.labels
+        }
+    else:
+        if not (set(label_states) <= allowed_labels):
+            raise HTTPException(status_code=422, detail="unknown typography label")
+        resolved_states = dict(label_states)
+    review_state = (
+        ReviewState.REVIEWED_REGULAR
+        if decision is CorrectionDecision.REVIEWED_REGULAR
+        else ReviewState.REVIEWED
+    )
+    try:
+        replacement = WordTypography(
+            word_id=stored_word_id,
+            text=text,
+            text_sha256=initial.text_sha256,
+            page_content_sha256=initial.page_sha256,
+            image_artifact_sha256=initial.image_sha256,
+            grapheme_map_version=GRAPHEME_SEGMENTATION_VERSION,
+            taxonomy_version=taxonomy.version,
+            taxonomy_hash=taxonomy.taxonomy_hash,
+            label_states=resolved_states,
+            spans=built_spans,
+            source_evidence_ids=source_evidence_ids,
+            word_revision=next_word_revision,
+            review_state=review_state,
+            metadata=metadata,
+        )
+        replacement.validate_taxonomy(taxonomy)
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"invalid typography replacement: {exc}") from exc
+    return replacement
+
+
+def _build_batch_append_item(
+    *,
+    logical_page_id: str,
+    canonical_word_id: str,
+    text: str,
+    initial: TypographyBinding,
+    working_records: list[TypographyJournalEnvelope],
+    id_map: Mapping[str, str],
+    taxonomy: TypographyTaxonomy,
+    state: ProjectState,
+    labeler_id: str,
+    decision: CorrectionDecision,
+    spans: tuple[TypographyBatchSpanInput, ...],
+    label_states: dict[str, LabelState] | None,
+    correction_id: str | None,
+    metadata: TypographyReviewMetadata | None,
+    source_evidence_ids: tuple[str, ...],
+) -> tuple[TypographyAppendEntry, TypographyJournalEnvelope]:
+    lineage = _correction_lineage_binding(initial, tuple(working_records), canonical_word_id, id_map)
+    word_head = next(
+        (
+            row.correction
+            for row in reversed(working_records)
+            if id_map.get(row.correction.word_id, row.correction.word_id) == canonical_word_id
+        ),
+        None,
+    )
+    stored_word_id = word_head.word_id if word_head is not None else canonical_word_id
+    next_word_revision = lineage.word_revision + 1
+    replacement = _build_batch_replacement(
+        stored_word_id=stored_word_id,
+        text=text,
+        initial=initial,
+        next_word_revision=next_word_revision,
+        taxonomy=taxonomy,
+        decision=decision,
+        spans=spans,
+        label_states=label_states,
+        source_evidence_ids=source_evidence_ids,
+        metadata=metadata,
+    )
+    resolved_correction_id = correction_id or uuid4().hex
+    try:
+        correction = TypographyCorrection(
+            correction_id=resolved_correction_id,
+            word_id=stored_word_id,
+            revision=(word_head.revision + 1) if word_head is not None else 1,
+            supersedes_id=word_head.correction_id if word_head is not None else None,
+            base_page_sha256=lineage.page_sha256,
+            base_image_sha256=lineage.image_sha256,
+            base_text_sha256=lineage.text_sha256,
+            base_word_revision=lineage.word_revision,
+            replacement_text_sha256=initial.text_sha256 if replacement is not None else None,
+            replacement_page_sha256=initial.page_sha256 if replacement is not None else None,
+            replacement_image_sha256=initial.image_sha256 if replacement is not None else None,
+            replacement_page_head_sha256=initial.page_head_sha256 if replacement is not None else None,
+            replacement_word_revision=next_word_revision if replacement is not None else None,
+            taxonomy_version=taxonomy.version,
+            taxonomy_hash=taxonomy.taxonomy_hash,
+            grapheme_map_version=GRAPHEME_SEGMENTATION_VERSION,
+            page_head_sha256=lineage.page_head_sha256,
+            labeler_id=labeler_id,
+            decision=decision,
+            replacement=replacement,
+            metadata=metadata,
+        )
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=f"invalid typography correction: {exc}") from exc
+
+    replacement_artifacts: tuple[ReplacementArtifact, ...] = ()
+    verified_payloads: tuple[tuple[ReplacementArtifact, bytes], ...] = ()
+    if replacement is not None:
+        try:
+            replacement_artifacts, verified_payloads = _server_replacement_artifacts(
+                correction_id=correction.correction_id,
+                state=state,
+                current=initial,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail="current replacement artifacts are unavailable",
+            ) from exc
+
+    entry = TypographyAppendEntry(
+        correction=correction,
+        current=initial,
+        replacement_artifacts=replacement_artifacts,
+        artifact_payloads=verified_payloads,
+    )
+    envelope = TypographyJournalEnvelope(
+        logical_page_id=logical_page_id,
+        correction=correction,
+        replacement_artifacts=replacement_artifacts,
+    )
+    return entry, envelope
+
+
+def _check_batch_contract(
+    body: TypographyCorrectionBatchRequest,
+    taxonomy: TypographyTaxonomy,
+) -> None:
+    if (
+        (body.taxonomy_version is not None and body.taxonomy_version != taxonomy.version)
+        or (body.taxonomy_hash is not None and body.taxonomy_hash != taxonomy.taxonomy_hash)
+        or (
+            body.grapheme_map_version is not None
+            and body.grapheme_map_version != GRAPHEME_SEGMENTATION_VERSION
+        )
+    ):
+        raise HTTPException(status_code=422, detail="typography contract is stale or tampered")
+
+
+def _resolve_batch_overrides(
+    overrides: tuple[TypographyBatchOverrideItem, ...],
+    *,
+    id_map: Mapping[str, str],
+    words_by_id: Mapping[str, tuple[str, TypographyBinding]],
+) -> tuple[list[tuple[str, TypographyBatchOverrideItem]], set[str]]:
+    resolved: list[tuple[str, TypographyBatchOverrideItem]] = []
+    override_ids: set[str] = set()
+    for item in overrides:
+        canonical_id = id_map.get(item.word_id, item.word_id)
+        if canonical_id not in words_by_id:
+            raise HTTPException(status_code=404, detail=f"word not found on page: {item.word_id}")
+        if canonical_id in override_ids:
+            raise HTTPException(
+                status_code=422,
+                detail=f"duplicate word_id in batch overrides: {item.word_id}",
+            )
+        override_ids.add(canonical_id)
+        resolved.append((canonical_id, item))
+    return resolved, override_ids
+
+
+def _word_already_reviewed(
+    working_records: list[TypographyJournalEnvelope],
+    *,
+    canonical_id: str,
+    id_map: Mapping[str, str],
+    initial: TypographyBinding,
+) -> bool:
+    prior_head = next(
+        (
+            row.correction
+            for row in reversed(working_records)
+            if id_map.get(row.correction.word_id, row.correction.word_id) == canonical_id
+        ),
+        None,
+    )
+    return (
+        prior_head is not None
+        and prior_head.effective_text_sha256 == initial.text_sha256
+        and typography_reviewed(prior_head, required_labels=_TYPOGRAPHY_REQUIRED_LABELS)
+    )
+
+
+def _persist_batch_entries(
+    *,
+    log: TypographyCorrectionLog,
+    logical_page_id: str,
+    entries: list[TypographyAppendEntry],
+    working_records: list[TypographyJournalEnvelope],
+    total_words: int,
+) -> None:
+    if not entries:
+        return
+    try:
+        folded = fold_exchange_history(tuple(_exchange_part(record) for record in working_records))
+        _ = CorrectionBundle(
+            schema_version=REVIEW_CONTRACT_VERSION,
+            configuration_hash="0" * 64,
+            labeling_bundle_id="0" * 64,
+            corrections=tuple(record.correction for record in working_records),
+            replacement_artifacts=folded.replacement_artifacts,
+            page_geometry=folded.page_geometry,
+            geometry=folded.geometry,
+            model_runs=folded.model_runs,
+            coordinate_transforms=folded.coordinate_transforms,
+        )
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"invalid portable correction batch: {exc}") from exc
+    try:
+        log.append_batch(entries, logical_page_id=logical_page_id)
+    except StaleTypographyBindingError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="replacement artifact publication failed") from exc
+    append_typography_review_counts_best_effort(
+        correction_log=log,
+        logical_page_id=logical_page_id,
+        total_words=total_words,
+        required_labels=_TYPOGRAPHY_REQUIRED_LABELS,
+    )
+
+
+@router.post(
+    "/api/projects/{project_id}/pages/{page_index}/typography/corrections-batch",
+    response_model=TypographyCorrectionBatchResponse,
+    operation_id="append_typography_corrections_batch",
+    dependencies=[Depends(bind_page_labeling_lease)],
+)
+def append_typography_corrections_batch(
+    project_id: str,
+    page_index: int,
+    body: TypographyCorrectionBatchRequest,
+    state: ProjectState = Depends(get_project_state),
+) -> TypographyCorrectionBatchResponse:
+    """Atomically append per-word typography overrides and optional regular confirmations."""
+    project = _project_page(project_id, page_index, state)
+    logical_page_id = _logical_page_id(project, page_index, state)
+    taxonomy = state.labeling_bundle.taxonomy if state.labeling_bundle else TYPOGRAPHY_TAXONOMY
+    _check_batch_contract(body, taxonomy)
+
+    log = TypographyCorrectionLog(project.project_root, corpus_root=project.project_root.parent)
+    with state.get_page_lock(page_index):
+        id_map = _canonical_word_id_map(project, page_index, state)
+        ordered_words = _ordered_page_word_bindings(project, page_index, state)
+        words_by_id = {wid: (text, binding) for wid, text, binding in ordered_words}
+        override_items, override_ids = _resolve_batch_overrides(
+            body.overrides, id_map=id_map, words_by_id=words_by_id
+        )
+
+        existing_records = log.records(logical_page_id)
+        epoch_records = (
+            log.current_epoch(existing_records, logical_page_id=logical_page_id, current=ordered_words[0][2])
+            if ordered_words
+            else ()
+        )
+        working_records = list(epoch_records)
+        entries: list[TypographyAppendEntry] = []
+        applied_word_ids: list[str] = []
+
+        for canonical_id, item in override_items:
+            text, initial = words_by_id[canonical_id]
+            entry, envelope = _build_batch_append_item(
+                logical_page_id=logical_page_id,
+                canonical_word_id=canonical_id,
+                text=text,
+                initial=initial,
+                working_records=working_records,
+                id_map=id_map,
+                taxonomy=taxonomy,
+                state=state,
+                labeler_id=body.labeler_id,
+                decision=item.decision,
+                spans=item.spans,
+                label_states=item.label_states,
+                correction_id=item.correction_id,
+                metadata=item.metadata if item.metadata is not None else body.metadata,
+                source_evidence_ids=item.source_evidence_ids,
+            )
+            entries.append(entry)
+            working_records.append(envelope)
+            applied_word_ids.append(canonical_id)
+
+        regular_marked_count = 0
+        skipped_count = 0
+        if body.mark_remaining_regular:
+            for canonical_id, text, initial in ordered_words:
+                if canonical_id in override_ids:
+                    continue
+                if body.skip_already_reviewed and _word_already_reviewed(
+                    working_records, canonical_id=canonical_id, id_map=id_map, initial=initial
+                ):
+                    skipped_count += 1
+                    continue
+                entry, envelope = _build_batch_append_item(
+                    logical_page_id=logical_page_id,
+                    canonical_word_id=canonical_id,
+                    text=text,
+                    initial=initial,
+                    working_records=working_records,
+                    id_map=id_map,
+                    taxonomy=taxonomy,
+                    state=state,
+                    labeler_id=body.labeler_id,
+                    decision=CorrectionDecision.REVIEWED_REGULAR,
+                    spans=(),
+                    label_states=None,
+                    correction_id=None,
+                    metadata=body.metadata,
+                    source_evidence_ids=("labeler-batch-review",),
+                )
+                entries.append(entry)
+                working_records.append(envelope)
+                applied_word_ids.append(canonical_id)
+                regular_marked_count += 1
+
+        _persist_batch_entries(
+            log=log,
+            logical_page_id=logical_page_id,
+            entries=entries,
+            working_records=working_records,
+            total_words=len(ordered_words),
+        )
+        review = typography_page_review(project_id, page_index, state)
+        return TypographyCorrectionBatchResponse(
+            project_id=project_id,
+            page_index=page_index,
+            logical_page_id=logical_page_id,
+            applied_count=len(entries),
+            regular_marked_count=regular_marked_count,
+            override_count=len(override_items),
+            skipped_count=skipped_count,
+            applied_word_ids=tuple(applied_word_ids),
+            review=review,
+        )
+
+
 def _page_records(
     project: Project,
     page_index: int,
@@ -1752,4 +2296,11 @@ def install_typography_router(app: FastAPI) -> None:
     app.openapi = enum_preserving_openapi  # type: ignore[method-assign]
 
 
-__all__ = ["TypographyContractDescriptor", "install_typography_router"]
+__all__ = [
+    "TypographyBatchOverrideItem",
+    "TypographyBatchSpanInput",
+    "TypographyContractDescriptor",
+    "TypographyCorrectionBatchRequest",
+    "TypographyCorrectionBatchResponse",
+    "install_typography_router",
+]

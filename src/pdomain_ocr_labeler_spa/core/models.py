@@ -338,6 +338,7 @@ class JobType(StrEnum):
     # only when the page is absent from both in-memory state and the labeled
     # store; a hit stays fully synchronous and submits no job.
     LOAD_PAGE = "load_page"
+    OCR_ALL = "ocr_all"
 
 
 class JobProgress(BaseModel):
@@ -384,6 +385,8 @@ class JobResult(TypedDict, total=False):
     failures: list[JobResultFailure]
     skipped_pages: int
     skipped_indices: list[int]
+    ocr_pages: int
+    failed_pages: int
     refined: int
     run_id: str
     proposal_count: int

@@ -3,7 +3,7 @@ kind: process
 status: active
 owner: maintainers
 created: 2026-05-19
-last_verified: 2026-11-13
+last_verified: 2026-12-16
 ---
 
 # docs/
@@ -72,7 +72,8 @@ This layout is workspace-standard; see
 
 ### plans/
 
-No plans are active.
+- [`plans/2026-12-16-llm-book-labeling.md`](plans/2026-12-16-llm-book-labeling.md) — implementation plan for LLM-driven
+  OCR book labeling (`REQ-1`–`REQ-7`)
 
 ### specs/
 

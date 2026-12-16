@@ -61,7 +61,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pdomain_book_tools.ocr.page import Page
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from ..core.models import BBox, GlyphAnnotationsModel, Project
 from ..core.persistence.config_yaml import AppConfig
@@ -112,6 +112,17 @@ router = APIRouter(
 # ── Request models ─────────────────────────────────────────────────────
 
 
+def _validate_gt_text(value: str) -> str:
+    """Reject GT text containing ligature codepoints or long-s."""
+    bad = [hex(ord(ch)) for ch in value if ord(ch) in _GT_FORBIDDEN_CODEPOINTS]
+    if bad:
+        raise ValueError(
+            f"GT text contains forbidden codepoints: {', '.join(bad)}. "
+            "Normalize ligatures and long-s to ASCII before saving GT."
+        )
+    return value
+
+
 class UpdateWordGroundTruthRequest(BaseModel):
     """Spec §2 line 285."""
 
@@ -130,13 +141,28 @@ class UpdateWordGroundTruthRequest(BaseModel):
         normalize these before calling the API; if raw glyph codepoints arrive
         here, it is a client-side bug and the 400 surfaces it clearly.
         """
-        bad = [hex(ord(ch)) for ch in v if ord(ch) in _GT_FORBIDDEN_CODEPOINTS]
-        if bad:
-            raise ValueError(
-                f"GT text contains forbidden codepoints: {', '.join(bad)}. "
-                "Normalize ligatures and long-s to ASCII before saving GT."
-            )
-        return v
+        return _validate_gt_text(v)
+
+
+class WordGroundTruthBatchItem(BaseModel):
+    """One word ground-truth edit inside ``POST .../words/gt-batch``."""
+
+    line_index: int = Field(ge=0)
+    word_index: int = Field(ge=0)
+    text: str
+    validated: bool | None = None
+
+    @field_validator("text")
+    @classmethod
+    def _reject_forbidden_codepoints(cls, v: str) -> str:
+        return _validate_gt_text(v)
+
+
+class UpdateWordGroundTruthBatchRequest(BaseModel):
+    """Body for ``POST .../words/gt-batch`` — atomic batch word GT edits."""
+
+    edits: list[WordGroundTruthBatchItem] = Field(default_factory=list)
+    validate_updated: bool = False
 
 
 class ApplyComponentRequest(BaseModel):
@@ -467,6 +493,136 @@ def update_word_ground_truth(
             store=store,
             changes=[{"type": "word_gt", "line": line_index, "word": word_index, "text": body.text}],
         ):
+            return _store_persist_failed_response(page_id=pstate.page_id)
+
+    return _refresh_payload_response(
+        project_id=project_id,
+        page_index=page_index,
+        project_state=project_state,
+        settings=settings,
+        app_config=app_config,
+        page_store=store,
+    )
+
+
+@router.post(
+    "/{project_id}/pages/{page_index}/words/gt-batch",
+    response_model=PagePayload,
+    operation_id="update_words_ground_truth_batch",
+)
+def update_words_ground_truth_batch(
+    *,
+    project_id: str,
+    page_index: int,
+    body: UpdateWordGroundTruthBatchRequest,
+    project_state: ProjectState = Depends(get_project_state),
+    settings: Settings = Depends(get_settings),
+    app_config: AppConfig = Depends(get_app_config),
+    store: LabelerPageStore | None = Depends(get_page_store_optional),
+) -> JSONResponse:
+    """``POST .../words/gt-batch`` — atomically update ground-truth text for many words.
+
+    Validates all ``(line_index, word_index)`` targets and rejects duplicate
+    targets before applying any edit so a bad entry never leaves the page
+    partially updated. Applies all text (and optional validation) changes under
+    one page lock, one generation bump, and one event-store persist.
+    """
+    err = _check_project_and_page(project_id, page_index, project_state)
+    if err is not None:
+        return err
+
+    page_lock = project_state.get_page_lock(page_index)
+    with page_lock:
+        pstate = project_state.get_page_state(page_index)
+        page = _resolve_page_object(pstate)
+        if pstate is None or page is None:
+            return _page_not_loaded(page_index)
+
+        if not body.edits:
+            return _refresh_payload_response(
+                project_id=project_id,
+                page_index=page_index,
+                project_state=project_state,
+                settings=settings,
+                app_config=app_config,
+                page_store=store,
+            )
+
+        resolved: list[tuple[WordGroundTruthBatchItem, Any]] = []
+        seen: set[tuple[int, int]] = set()
+        for item in body.edits:
+            key = (item.line_index, item.word_index)
+            if key in seen:
+                return JSONResponse(
+                    status_code=400,
+                    content=ApiError(
+                        error="duplicate_word_target",
+                        message=(
+                            f"duplicate target ({item.line_index}, {item.word_index}) in gt-batch request"
+                        ),
+                    ).model_dump(),
+                )
+            seen.add(key)
+            word = _resolve_word(page, item.line_index, item.word_index)
+            if word is None:
+                return _word_not_found(item.line_index, item.word_index)
+            resolved.append((item, word))
+
+        snapshots = [
+            (
+                word,
+                getattr(word, "ground_truth_text", None),
+                hasattr(word, "is_validated"),
+                getattr(word, "is_validated", None),
+                list(getattr(word, "word_labels", None) or []),
+            )
+            for _item, word in resolved
+        ]
+        orig_generation = pstate.generation
+
+        def _rollback() -> None:
+            for word, orig_gt, had_val, orig_val, orig_labels in snapshots:
+                word.ground_truth_text = orig_gt
+                if had_val:
+                    word.is_validated = orig_val
+                elif hasattr(word, "is_validated"):
+                    delattr(word, "is_validated")
+                if hasattr(word, "word_labels"):
+                    word.word_labels = list(orig_labels)
+            pstate.generation = orig_generation
+
+        change_items: list[dict[str, Any]] = []
+        try:
+            for item, word in resolved:
+                word.ground_truth_text = item.text
+                effective_validated = (
+                    item.validated
+                    if item.validated is not None
+                    else (True if body.validate_updated else None)
+                )
+                if effective_validated is not None:
+                    _apply_word_validated(word, effective_validated)
+                entry: dict[str, Any] = {
+                    "line": item.line_index,
+                    "word": item.word_index,
+                    "text": item.text,
+                }
+                if effective_validated is not None:
+                    entry["validated"] = effective_validated
+                change_items.append(entry)
+
+            pstate.generation += 1
+            persisted = _save_to_store_best_effort(
+                pstate=pstate,
+                store=store,
+                changes=[{"type": "word_gt_batch", "edits": change_items}],
+            )
+        except Exception:
+            _rollback()
+            raise
+
+        if not persisted:
+            _rollback()
             return _store_persist_failed_response(page_id=pstate.page_id)
 
     return _refresh_payload_response(
@@ -1957,8 +2113,10 @@ __all__ = [
     "SetCharBboxesRequest",
     "SplitWordRequest",
     "ToggleValidatedRequest",
+    "UpdateWordGroundTruthBatchRequest",
     "UpdateWordGroundTruthRequest",
     "ValidateBatchRequest",
+    "WordGroundTruthBatchItem",
     "install_words_router",
     "router",
 ]

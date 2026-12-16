@@ -236,6 +236,20 @@ class ProposePageKindsResponse(BaseModel):
     job_id: str
 
 
+class OcrAllRequest(BaseModel):
+    """Body for ``POST /api/projects/{id}/ocr-all`` — REQ-3 book-wide OCR job."""
+
+    force: bool = False
+    page_indices: list[int] | None = None
+    engine: Literal["local_doctr", "tesseract"] | None = None
+
+
+class OcrAllResponse(BaseModel):
+    """Response for ``POST /api/projects/{id}/ocr-all`` → 202."""
+
+    job_id: str
+
+
 class LoadProjectResponse(BaseModel):
     """M2 slice-5 response — interim shape on the path to spec-canonical.
 
@@ -1072,6 +1086,66 @@ def post_propose_page_kinds(
     return JSONResponse(status_code=202, content={"job_id": job_id})
 
 
+@router.post(
+    "/{project_id}/ocr-all",
+    status_code=202,
+    response_model=OcrAllResponse,
+    operation_id="ocr_all_pages",
+)
+def post_ocr_all(
+    project_id: str,
+    body: OcrAllRequest | None = None,
+    project_state: ProjectState = Depends(get_project_state),
+    runner: JobRunner = Depends(get_job_runner),
+) -> JSONResponse:
+    """``POST /api/projects/{id}/ocr-all`` → ``202 {job_id}`` — REQ-3 book-wide OCR.
+
+    Enqueues an ``ocr_all`` background job that runs OCR across every targeted
+    page in the active project. When ``force=False`` (default), pages already
+    in memory or warm in the page store are skipped.
+    """
+    project = project_state.loaded_project
+    if project is None or project.project_id != project_id:
+        return JSONResponse(
+            status_code=404,
+            content=ApiError(
+                error="project_not_found",
+                message=f"project not found or not loaded: {project_id}",
+            ).model_dump(),
+        )
+
+    req = body or OcrAllRequest()
+    normalized_indices: list[int] | None = None
+    if req.page_indices is not None:
+        seen: set[int] = set()
+        normalized_indices = []
+        for idx in req.page_indices:
+            if idx < 0 or idx >= project.total_pages:
+                return JSONResponse(
+                    status_code=400,
+                    content=ApiError(
+                        error="invalid_page_index",
+                        message=f"page index {idx} out of range [0, {project.total_pages})",
+                    ).model_dump(),
+                )
+            if idx not in seen:
+                seen.add(idx)
+                normalized_indices.append(idx)
+
+    job_id = runner.submit(
+        "ocr_all",
+        project_id=project_id,
+        payload={
+            "project_id": project_id,
+            "force": req.force,
+            "page_indices": normalized_indices,
+            "engine": req.engine,
+            "page_count": len(normalized_indices) if normalized_indices is not None else project.total_pages,
+        },
+    )
+    return JSONResponse(status_code=202, content={"job_id": job_id})
+
+
 def install_projects_router(app) -> None:  # type: ignore[no-untyped-def]
     """Register the projects router. Called from ``bootstrap.build_app``."""
     app.include_router(router)
@@ -1084,6 +1158,8 @@ __all__ = [
     "ListProjectsResponse",
     "LoadProjectRequest",
     "LoadProjectResponse",
+    "OcrAllRequest",
+    "OcrAllResponse",
     "ProjectKey",
     "ProposePageKindsResponse",
     "SetSourceProjectsRootRequest",
