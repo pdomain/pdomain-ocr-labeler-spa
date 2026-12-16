@@ -21,13 +21,14 @@ from pdomain_ocr_labeler_spa.core.jobs.handlers.export import (
     _page_is_validated,
     _page_provenance_for_export,
     _scan_labeled_pages,
-    _write_export_page,
     export_output_dir,
+    stage_export_output,
 )
 from pdomain_ocr_labeler_spa.core.label_provenance import (
     LabelProvenanceLog,
     PageProvenance,
     ProvenanceIsolationError,
+    plan_export,
 )
 
 # ---------------------------------------------------------------------------
@@ -415,12 +416,16 @@ async def test_handle_export_style_subfolder(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_handle_export_cancel_removes_partial_output(tmp_path: Path) -> None:
-    """Cancel during export deletes partial output directory."""
+@pytest.mark.parametrize("dataset_split", ["train", "validation"])
+@pytest.mark.parametrize("cancel_at_page", [2, 3])
+async def test_handle_export_cancel_preserves_prior_output(
+    tmp_path: Path, dataset_split: str, cancel_at_page: int
+) -> None:
     from datetime import UTC, datetime
 
     from pdomain_ocr_labeler_spa.core.jobs.handlers.export import handle_export
     from pdomain_ocr_labeler_spa.core.jobs.runner import Job, JobStatus
+    from pdomain_ocr_labeler_spa.core.label_provenance import LabelProvenanceLog
 
     data_root = tmp_path / "data"
     proj_dir = data_root / "labeled-projects" / "proj2"
@@ -430,10 +435,18 @@ async def test_handle_export_cancel_removes_partial_output(tmp_path: Path) -> No
         _write_envelope(proj_dir / f"proj2_{i:03d}.json", validated=True)
         (proj_dir / f"proj2_{i:03d}.png").write_bytes(b"\x00")
 
-    # Create partial output to verify it's cleaned up.
-    partial_dir = data_root / "doctr-export" / "proj2"
-    partial_dir.mkdir(parents=True)
-    (partial_dir / "partial.txt").write_text("partial")
+    train_root = data_root / "doctr-export"
+    eval_root = data_root / "doctr-export-validation"
+    own_root, other_root = (train_root, eval_root) if dataset_split == "train" else (eval_root, train_root)
+    prior_dir = own_root / "proj2" / "all"
+    prior_dir.mkdir(parents=True)
+    old_labels = prior_dir / "labels.json"
+    _ = old_labels.write_bytes(b'{"old": "correct"}')
+    manifest = own_root / "manifest.json"
+    _ = manifest.write_bytes(b'{"projects": {}}')
+    other_export = other_root / "proj2" / "finished.txt"
+    other_export.parent.mkdir(parents=True)
+    _ = other_export.write_text("finished", encoding="utf-8")
 
     runner, _settings = _make_runner_with_settings(tmp_path)
     runner.context["settings"] = MagicMock(data_root=data_root)
@@ -441,15 +454,14 @@ async def test_handle_export_cancel_removes_partial_output(tmp_path: Path) -> No
     call_count = 0
 
     with (
-        patch("pdomain_ocr_labeler_spa.core.jobs.handlers.export._export_page"),
+        patch("pdomain_ocr_labeler_spa.core.jobs.handlers.export._export_page") as mock_export,
         patch("pdomain_ocr_labeler_spa.core.jobs.handlers.export._load_page_from_envelope_file") as mock_load,
     ):
 
         def side_effect(path):
             nonlocal call_count
             call_count += 1
-            if call_count == 2:
-                # Simulate cancel on second page by updating job status.
+            if call_count == cancel_at_page:
                 job_in_runner = runner._jobs.get("j3")
                 if job_in_runner:
                     runner._jobs["j3"] = job_in_runner.model_copy(update={"status": JobStatus.CANCELLED})
@@ -457,34 +469,36 @@ async def test_handle_export_cancel_removes_partial_output(tmp_path: Path) -> No
 
         mock_load.side_effect = side_effect
 
+        def write_staged_page(_page: object, _image: Path, output: Path, **_kwargs: object) -> None:
+            assert old_labels.read_bytes() == b'{"old": "correct"}'
+            _ = (output / "labels.json").write_bytes(b'{"new": "cancelled"}')
+
+        mock_export.side_effect = write_staged_page
         job = Job(
             job_id="j3",
             job_type="export",
             project_id="proj2",
-            payload={"scope": "all_validated"},
+            payload={
+                "scope": "all_validated",
+                "dataset_split": dataset_split,
+                "provenance_project_root": str(proj_dir),
+            },
             created_at=datetime.now(UTC),
         )
         runner._jobs["j3"] = job
         await handle_export(runner, job)
 
-    # Partial output directory must have been removed.
-    assert not partial_dir.exists()
+    assert old_labels.read_bytes() == b'{"old": "correct"}'
+    assert manifest.read_bytes() == b'{"projects": {}}'
+    assert other_export.read_text(encoding="utf-8") == "finished"
+    assert not list(data_root.glob(".doctr-export-*"))
+    assert LabelProvenanceLog(proj_dir).page_state(0).eval_role is None
 
-    # The remaining (third) page was never loaded — export stopped before
-    # starting it once the cancel (set mid-page-two's load) was noticed at
-    # the top of the next iteration.
-    assert call_count == 2
-
-    # The job's final message states it was cancelled and how much was done,
-    # so an HTTP poller sees the same honest summary an SSE client missed.
-    # Pages 0 and 1 both finished exporting before the cancel was noticed —
-    # the check runs at the top of each iteration, so a cancel that lands
-    # mid-page never interrupts that page's own export.
     final_job = runner.get_job("j3")
     assert final_job is not None
     assert final_job.status is JobStatus.CANCELLED
     assert "cancelled" in final_job.message.lower()
-    assert "2 of 3" in final_job.message
+    assert f"{cancel_at_page} of 3" in final_job.message
 
 
 @pytest.mark.asyncio
@@ -548,6 +562,23 @@ async def test_handle_export_cancel_queues_a_notification_toast(tmp_path: Path) 
     assert "1 of 2" in notifications[0].message
 
 
+def test_failed_export_manifest_restores_previous_output(tmp_path: Path) -> None:
+    from pdomain_ocr_labeler_spa.core.jobs.handlers.export import _publish_staged_export
+
+    published = tmp_path / "data" / "book"
+    published.mkdir(parents=True)
+    _ = (published / "labels.json").write_text("old labels", encoding="utf-8")
+    staged = tmp_path / "staging" / "book"
+    staged.mkdir(parents=True)
+    _ = (staged / "labels.json").write_text("new labels", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="could not write DocTR export manifest"):
+        _publish_staged_export(staged, published, write_manifest=lambda: False)
+
+    assert (published / "labels.json").read_text(encoding="utf-8") == "old labels"
+    assert (staged / "labels.json").read_text(encoding="utf-8") == "new labels"
+
+
 async def test_handle_export_cancel_checked_via_shared_helper(tmp_path: Path) -> None:
     """The cancel check goes through ``JobRunner.is_cancelled``, not a raw status poll."""
     from datetime import UTC, datetime
@@ -585,7 +616,7 @@ async def test_handle_export_cancel_checked_via_shared_helper(tmp_path: Path) ->
     with patch("pdomain_ocr_labeler_spa.core.jobs.handlers.export._export_page"):
         await handle_export(runner, job)
 
-    assert calls == ["j4"]
+    assert calls == ["j4", "j4"]
 
 
 # ---------------------------------------------------------------------------
@@ -749,7 +780,7 @@ def test_live_log_beats_a_null_frozen_eval_role(tmp_path: Path) -> None:
     assert found.eval_role == "validation"
 
 
-def test_a_refused_export_keeps_an_older_project_directory(tmp_path: Path) -> None:
+def test_a_refused_export_preserves_published_outputs(tmp_path: Path) -> None:
     project = tmp_path / "project"
     log = LabelProvenanceLog(project)
     log.seal_eval(
@@ -759,44 +790,14 @@ def test_a_refused_export_keeps_an_older_project_directory(tmp_path: Path) -> No
     )
     export_root = tmp_path / "doctr-export" / "book"
     export_root.mkdir(parents=True)
-    (export_root / "keep.txt").write_text("older export", encoding="utf-8")
-
-    def write_page() -> None:
-        raise AssertionError("a sealed page must not be written into train")
-
-    with pytest.raises(ProvenanceIsolationError, match="cannot enter a train export"):
-        _write_export_page(
-            project_root=project,
-            page_index=0,
-            dataset_split="train",
-            actor="human",
-            write_page=write_page,
-            export_root=export_root,
-            export_existed=True,
-        )
-    assert (export_root / "keep.txt").read_text(encoding="utf-8") == "older export"
-
-
-def test_a_refused_export_removes_a_directory_this_run_created(tmp_path: Path) -> None:
-    project = tmp_path / "project"
-    log = LabelProvenanceLog(project)
-    log.seal_eval(
+    kept = export_root / "keep.txt"
+    _ = kept.write_text("older export", encoding="utf-8")
+    starting_plan = plan_export(
         (PageProvenance(page_index=0, actor="human", provenance_tier="human_gold", eval_role=None),),
-        "test",
-        actor="human",
+        "train",
     )
-    export_root = tmp_path / "doctr-export" / "book"
-    export_root.mkdir(parents=True)
-    (export_root / "partial.txt").write_text("this run", encoding="utf-8")
-
-    with pytest.raises(ProvenanceIsolationError):
-        _write_export_page(
-            project_root=project,
-            page_index=0,
-            dataset_split="train",
-            actor="human",
-            write_page=lambda: None,
-            export_root=export_root,
-            export_existed=False,
-        )
-    assert not export_root.exists()
+    with stage_export_output(tmp_path, "book", dataset_split="train", style_filters=[]) as staged:
+        _ = (staged.staged_root / "keep.txt").write_text("this run", encoding="utf-8")
+        with pytest.raises(ProvenanceIsolationError, match="cannot enter a train export"):
+            staged.publish(project_root=project, page_indices=[0], plan=starting_plan, task_stats=[])
+    assert kept.read_text(encoding="utf-8") == "older export"

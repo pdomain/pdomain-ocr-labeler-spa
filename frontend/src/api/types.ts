@@ -1144,12 +1144,7 @@ export interface paths {
         };
         /**
          * List Exports
-         * @description ``GET /api/projects/{id}/exports`` — this project's saved export.
-         *
-         *     Spec §5.9 line 326. Reads ``doctr-export/manifest.json`` and remaps this
-         *     project's entry to ``ExportManifest`` (Wave 1.0–1.1). Missing manifest or
-         *     unknown project → empty list. Unreadable manifest → 500
-         *     ``export_history_unreadable``, so a failed read never looks like no export.
+         * @description List the project's saved export for each dataset split.
          */
         get: operations["list_exports_api_projects__project_id__exports_get"];
         put?: never;
@@ -4189,11 +4184,7 @@ export interface components {
         };
         /**
          * ExportManifest
-         * @description One past export for a project — Wave 1.0 remap of doctr-export disk.
-         *
-         *     Disk source: ``<data_root>/doctr-export/manifest.json`` entry under
-         *     ``projects[project_id]``. Remap documented in
-         *     ``docs/context/decisions.md`` (2026-07-21 Export list API).
+         * @description One saved project export for a dataset split.
          */
         ExportManifest: {
             /** Job Id */

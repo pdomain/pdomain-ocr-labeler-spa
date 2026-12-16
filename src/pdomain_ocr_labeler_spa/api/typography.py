@@ -626,8 +626,14 @@ def _imported_text_head(
     project: Project, page_index: int, state: ProjectState, word_id: str
 ) -> ImportedTextValidationHead:
     binding = _imported_text_binding(project, page_index, state, word_id)
-    return ImportedTextValidationLog(project.project_root, corpus_root=project.project_root.parent).head(
-        binding
+    return _imported_text_log(project, state).head(binding)
+
+
+def _imported_text_log(project: Project, state: ProjectState) -> ImportedTextValidationLog:
+    return ImportedTextValidationLog(
+        project.project_root,
+        corpus_root=project.project_root.parent,
+        page_scoped=state.has_book_labeling_session,
     )
 
 
@@ -1293,27 +1299,29 @@ def append_typography_correction(
                 ):
                     raise HTTPException(status_code=422, detail="replacement artifact hash mismatch")
                 verified_payloads.append((artifact, payload))
-        try:
-            log.append(
-                correction,
-                logical_page_id=logical_page_id,
-                current=initial,
-                replacement_artifacts=replacement_artifacts,
-                page_geometry=submission.page_geometry,
-                geometry=submission.geometry,
-                model_runs=submission.model_runs,
-                coordinate_transforms=submission.coordinate_transforms,
-                artifact_payloads=tuple(verified_payloads),
-            )
-        except StaleTypographyBindingError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        except (OSError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail="replacement artifact publication failed") from exc
-        LabelProvenanceLog(project.project_root).record(
+        with LabelProvenanceLog(project.project_root).review_mutation(
             page_index=page_index,
             kind="typography",
             write=current_review_write(),
-        )
+        ):
+            try:
+                log.append(
+                    correction,
+                    logical_page_id=logical_page_id,
+                    current=initial,
+                    replacement_artifacts=replacement_artifacts,
+                    page_geometry=submission.page_geometry,
+                    geometry=submission.geometry,
+                    model_runs=submission.model_runs,
+                    coordinate_transforms=submission.coordinate_transforms,
+                    artifact_payloads=tuple(verified_payloads),
+                )
+            except StaleTypographyBindingError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=422, detail="replacement artifact publication failed"
+                ) from exc
         # P2-TYPOGRAPHY-ROLLUP: append only after the correction above has
         # durably succeeded — mirrors save_page_content_to_store's "append
         # only after the head write has succeeded" ordering — and the
@@ -1688,17 +1696,17 @@ def _persist_batch_entries(
         )
     except (ValidationError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"invalid portable correction batch: {exc}") from exc
-    try:
-        log.append_batch(entries, logical_page_id=logical_page_id)
-    except StaleTypographyBindingError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except (OSError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail="replacement artifact publication failed") from exc
-    LabelProvenanceLog(project_root).record(
+    with LabelProvenanceLog(project_root).review_mutation(
         page_index=page_index,
         kind="typography",
         write=current_review_write(),
-    )
+    ):
+        try:
+            log.append_batch(entries, logical_page_id=logical_page_id)
+        except StaleTypographyBindingError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="replacement artifact publication failed") from exc
     append_typography_review_counts_best_effort(
         correction_log=log,
         logical_page_id=logical_page_id,
@@ -1869,20 +1877,20 @@ def set_imported_text_validation(
     project = _project_page(project_id, page_index, state)
     with state.get_page_lock(page_index):
         binding = _imported_text_binding(project, page_index, state, word_id)
-        log = ImportedTextValidationLog(project.project_root, corpus_root=project.project_root.parent)
-        try:
-            head = log.append(
-                binding,
-                validated=submission.validated,
-                expected_head=submission.expected_head,
-            )
-        except StaleImportedTextValidationError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        LabelProvenanceLog(project.project_root).record(
+        log = _imported_text_log(project, state)
+        with LabelProvenanceLog(project.project_root).review_mutation(
             page_index=page_index,
             kind="typography",
             write=current_review_write(),
-        )
+        ):
+            try:
+                head = log.append(
+                    binding,
+                    validated=submission.validated,
+                    expected_head=submission.expected_head,
+                )
+            except StaleImportedTextValidationError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         return _imported_text_response(project, page_index, head)
 
 

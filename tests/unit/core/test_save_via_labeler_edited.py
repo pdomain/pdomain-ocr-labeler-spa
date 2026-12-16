@@ -1,11 +1,14 @@
 """Test that save_page_to_store fires LabelerEdited event — persists across reload."""
 
+import fcntl
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from pdomain_ops.page_aggregate import PageAggregate
 from pdomain_ops.pages import PageRecord
 
+from pdomain_ocr_labeler_spa.core.label_provenance import LabelProvenanceLog, ReviewWrite
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 
 
@@ -24,6 +27,46 @@ def test_save_page_fires_labeler_edited_event(tmp_path: Path) -> None:
     reloaded = store.get_page(page_id)
     assert len(reloaded.record.changelog) == 1
     assert reloaded.record.changelog[0].changes == changes
+
+
+def test_reviewed_page_save_keeps_provenance_lock_until_persisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdomain_book_tools.ocr.page import Page
+
+    from pdomain_ocr_labeler_spa.core.page_state import save_page_content_to_store
+
+    store = LabelerPageStore(project_dir=tmp_path)
+    provenance = LabelProvenanceLog(tmp_path)
+    page_id = uuid4()
+    persist = store.save_page
+    persist(PageAggregate(PageRecord(page_id=page_id, page_index=0, source="ocr")))
+
+    def persist_while_locked(aggregate: PageAggregate) -> None:
+        with provenance.path.open("rb") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        persist(aggregate)
+
+    monkeypatch.setattr(store, "save_page", persist_while_locked)
+    try:
+        _ = save_page_content_to_store(
+            page_id=page_id,
+            page=Page(width=32, height=32, page_index=0, blocks=[]),
+            store=store,
+            review=ReviewWrite(actor="llm", provenance_tier="llm_silver"),
+            page_index=0,
+            kind="word_gt",
+        )
+        node_graph = store.get_page(page_id).record.provenance
+        assert node_graph is not None
+        assert node_graph.nodes[node_graph.head_id].extra == {
+            "actor": "llm",
+            "provenance_tier": "llm_silver",
+            "eval_role": "train",
+        }
+        assert provenance.page_state(0).provenance_tier == "llm_silver"
+    finally:
+        store.close()
 
 
 def test_labeler_edited_event_persists_across_store_reload(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 from pathlib import Path
 
@@ -162,6 +163,38 @@ def test_seal_then_silver_write_is_refused(tmp_path: Path) -> None:
         )
     assert log.page_state(3).eval_role == "validation"
     assert log.page_state(3).provenance_tier == "human_gold"
+
+
+def test_review_mutation_rechecks_admission_before_touching_sealed_page(tmp_path: Path) -> None:
+    log = LabelProvenanceLog(tmp_path)
+    incoming = ReviewWrite(actor="llm", provenance_tier="llm_silver")
+    admitted = log.page_state(0)
+    assert admit_review_write(existing=admitted, incoming=incoming) == ("llm_silver", "train")
+    log.seal_eval((admitted,), "validation", actor="human")
+    journal = tmp_path / "typography.jsonl"
+
+    with (
+        pytest.raises(ProvenanceIsolationError, match="refuse non-gold"),
+        log.review_mutation(page_index=0, kind="typography", write=incoming),
+    ):
+        _ = journal.write_text("review", encoding="utf-8")
+
+    assert not journal.exists()
+    assert log.page_state(0).eval_role == "validation"
+
+
+def test_review_mutation_holds_provenance_lock_during_journal_update(tmp_path: Path) -> None:
+    log = LabelProvenanceLog(tmp_path)
+    silver = ReviewWrite(actor="llm", provenance_tier="llm_silver")
+
+    with (
+        log.review_mutation(page_index=0, kind="typography", write=silver),
+        log.path.open("rb") as contender,
+        pytest.raises(BlockingIOError),
+    ):
+        fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    assert log.page_state(0) == PageProvenance(0, "llm", "llm_silver", "train")
 
 
 def test_a_sealed_eval_page_refuses_a_train_role(tmp_path: Path) -> None:

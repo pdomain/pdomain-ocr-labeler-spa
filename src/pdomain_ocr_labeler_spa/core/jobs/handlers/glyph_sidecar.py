@@ -42,11 +42,21 @@ skipped entirely rather than defaulted.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from pdomain_book_contracts.ocr.glyph_annotations import GlyphAnnotations
+
+from ...labeler_sidecars import sidecars_from_page
+from ...models import GlyphAnnotationsModel
+
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from pdomain_book_tools.ocr.page import Page
+
+log = logging.getLogger(__name__)
 
 # Sits next to labels.json in the same recognition/ directory it joins
 # against — the crop ids used as keys here are exactly the keys DocTR's
@@ -94,6 +104,25 @@ def recognition_crop_id(
     return f"{prefix}_{page_index}_{ix1}_{ix2}_{iy1}_{iy2}.png"
 
 
+def _stored_glyphs_by_word(page: Page) -> dict[int, GlyphAnnotations | None]:
+    sidecars = sidecars_from_page(page)
+    if sidecars is None or not sidecars.glyph_annotations_map:
+        return {}
+    marks: dict[int, GlyphAnnotations | None] = {}
+    for line_index, line in enumerate(page.lines):
+        for word_index, word in enumerate(line.words):
+            key = f"{line_index}_{word_index}"
+            if key not in sidecars.glyph_annotations_map:
+                continue
+            try:
+                annotation = GlyphAnnotationsModel.model_validate(sidecars.glyph_annotations_map[key])
+                marks[id(word)] = GlyphAnnotations.from_dict(annotation.model_dump(mode="json"))
+            except ValueError:
+                log.warning("Invalid saved glyph annotation on page %d at %s", page.page_index, key)
+                marks[id(word)] = None
+    return marks
+
+
 def build_glyph_feature_entries(
     page: Any,
     *,
@@ -111,17 +140,17 @@ def build_glyph_feature_entries(
     method skips them) so every crop id produced here is a crop id that call
     actually wrote to ``labels.json`` — never a superset.
 
-    A word is included only when ``word.glyph_annotations is not None``:
-    that is the one signal that distinguishes "reviewed; nothing present"
-    from "never reviewed" (see module docstring).
+    A word is included only when it has an annotation in the saved sidecars
+    or on the legacy OCR word itself.
     """
     words = page.words
     if word_filter is not None:
         words = [w for w in words if word_filter(w)]
 
+    stored_glyphs = _stored_glyphs_by_word(page)
     entries: dict[str, GlyphFeatureEntry] = {}
     for word in words:
-        annotations = word.glyph_annotations
+        annotations = stored_glyphs.get(id(word), word.glyph_annotations)
         if annotations is None:
             continue
         if not has_label_formatter and not word.ground_truth_text:

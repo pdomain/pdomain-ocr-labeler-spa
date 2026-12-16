@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -68,17 +69,17 @@ def _artifact(*, source: ArtifactSource, sha256: str) -> ArtifactRef:
     )
 
 
-def _page_record(*, f2: bytes, image_sha256: str, page_id: str) -> TypographyPageRecord:
+def _page_record(*, f2: bytes, image_sha256: str, page_id: str, text: str = "x") -> TypographyPageRecord:
     f2_sha256 = _sha(f2)
     page_key = f"{page_id.rsplit(':', maxsplit=1)[-1]}.png"
     member_prefix = json.dumps(page_key).encode() + b":"
     value_start = f2.index(member_prefix) + len(member_prefix)
-    lexical_value = json.dumps("x").encode()
+    lexical_value = json.dumps(text).encode()
     value_end = value_start + len(lexical_value)
     source_slice = SourceSlice(
         artifact_sha256=f2_sha256,
         byte_start=value_start + 1,
-        byte_end=value_end - 1,
+        byte_end=value_start + 2,
     )
     return TypographyPageRecord(
         schema_version=TYPOGRAPHY_PAGE_RECORD_EXTERNAL_F2_SCHEMA_VERSION,
@@ -103,30 +104,38 @@ def _page_record(*, f2: bytes, image_sha256: str, page_id: str) -> TypographyPag
         ),
         f2_page_key=page_key,
         f2_page_value_lexical_byte_range=(value_start, value_end),
-        f2_decoded_page_utf8_sha256=_sha(b"x"),
-        parsed_text="x",
-        graphemes=(
+        f2_decoded_page_utf8_sha256=_sha(text.encode()),
+        parsed_text=text,
+        graphemes=tuple(
             Grapheme(
-                index=0,
-                text="x",
-                source_slices=(source_slice,),
+                index=index,
+                text=character,
+                source_slices=(
+                    SourceSlice(
+                        artifact_sha256=f2_sha256,
+                        byte_start=value_start + index + 1,
+                        byte_end=value_start + index + 2,
+                    ),
+                ),
                 normalized_from=None,
-            ),
+            )
+            for index, character in enumerate(text)
         ),
-        ocr_tokens=(
+        ocr_tokens=tuple(
             OcrTokenRef(
-                token_id="word",
-                text="x",
+                token_id=f"word-{index}",
+                text=match.group(),
                 confidence=1.0,
                 bbox=BoundingBox(
                     top_left=Point(0, 0, is_normalized=False),
                     bottom_right=Point(1, 1, is_normalized=False),
                 ),
                 line_id="line",
-                grapheme_start=0,
-                grapheme_end=1,
+                grapheme_start=match.start() - index,
+                grapheme_end=match.end() - index,
                 alignment_id="alignment",
-            ),
+            )
+            for index, match in enumerate(re.finditer(r"\S+", text))
         ),
         style_spans=(
             StyleSpan(
@@ -152,8 +161,8 @@ def _page_record(*, f2: bytes, image_sha256: str, page_id: str) -> TypographyPag
                 target_artifact_sha256=image_sha256,
                 source_coordinate_space=SourceCoordinateSpace.SOURCE_GRAPHEMES,
                 target_coordinate_space=TargetCoordinateSpace.OCR_GRAPHEMES,
-                source_range=(0, 1),
-                target_range=(0, 1),
+                source_range=(0, len(text)),
+                target_range=(0, len(text.replace(" ", ""))),
                 operations=(),
                 score=1.0,
                 margin=None,
@@ -254,13 +263,18 @@ def _write_book(
     valid_images: bool = False,
     edition_companion: bool = False,
     taxonomy: TypographyTaxonomy | None = None,
+    page_texts: tuple[str, ...] | None = None,
+    page_images: tuple[bytes, ...] | None = None,
 ) -> BookLabelingManifest:
     root.mkdir()
     source = root / "source"
     source.mkdir()
     page_names = tuple(f"{index:03d}.png" for index in range(page_count))
     page_ids = tuple(f"pgdp:project:{page_name.removesuffix('.png')}" for page_name in page_names)
-    f2 = b"{" + b",".join(json.dumps(page_name).encode() + b':"x"' for page_name in page_names) + b"}\n"
+    texts = page_texts if page_texts is not None else ("x",) * page_count
+    assert all(re.fullmatch(r"[A-Za-z0-9]+(?: [A-Za-z0-9]+)*", text) for text in texts)
+    f2 = (json.dumps(dict(zip(page_names, texts, strict=True)), separators=(",", ":")) + "\n").encode()
+    assert page_images is None or len(page_images) == page_count
     p3 = f2
     (source / "F2.json").write_bytes(f2)
     (source / "P3.json").write_bytes(p3)
@@ -300,11 +314,13 @@ def _write_book(
         ),
     )
     pages: list[BookLabelingPage] = []
-    for index, page_name in enumerate(page_names):
+    for index, (page_name, text) in enumerate(zip(page_names, texts, strict=True)):
         page_id = f"pgdp:project:{page_name.removesuffix('.png')}"
         image = _fixture_image(index) if valid_images else f"image-{index}".encode()
+        if page_images is not None:
+            image = page_images[index]
         image_sha256 = _sha(image)
-        record = _page_record(f2=f2, image_sha256=image_sha256, page_id=page_id)
+        record = _page_record(f2=f2, image_sha256=image_sha256, page_id=page_id, text=text)
         record_bytes = record.to_json_bytes()
         page_sha256 = _sha(record_bytes)
         page_head = (
@@ -327,7 +343,7 @@ def _write_book(
             page_id=page_id,
             page_sha256=page_sha256,
             image_sha256=image_sha256,
-            text_sha256=_sha(b"x"),
+            text_sha256=_sha(text.encode()),
             page_head_sha256=_sha(page_head),
             artifacts=(
                 ArtifactReference(
@@ -364,11 +380,11 @@ def _write_book(
                     byte_end=1,
                 ),
             ),
-            words=(
+            words=tuple(
                 WordTypography(
-                    word_id=f"7ca20136-634e-5282-a071-{index:012d}",
-                    text="x",
-                    text_sha256=_sha(b"x"),
+                    word_id=f"7ca20136-634e-5282-a071-{index + word_index * page_count:012d}",
+                    text=word,
+                    text_sha256=_sha(word.encode()),
                     page_content_sha256=page_sha256,
                     image_artifact_sha256=image_sha256,
                     grapheme_map_version=GRAPHEME_SEGMENTATION_VERSION,
@@ -376,7 +392,8 @@ def _write_book(
                     taxonomy_hash=taxonomy.taxonomy_hash,
                     label_states={"italic": LabelState.UNKNOWN},
                     source_evidence_ids=("f2-evidence",),
-                ),
+                )
+                for word_index, word in enumerate(text.split())
             ),
         )
         page_directory = root / "pages" / f"{index:04d}-{bundle.bundle_id}"

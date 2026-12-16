@@ -15,7 +15,8 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -266,6 +267,20 @@ class LabelProvenanceLog:
         finally:
             os.close(fd)
 
+    @contextmanager
+    def review_mutation(self, *, page_index: int, kind: str, write: ReviewWrite) -> Iterator[ReviewWrite]:
+        """Admit a journal mutation and record its provenance under the same nonreentrant lock."""
+        kind = _token(kind, field="kind")
+        fd = self._lock()
+        try:
+            existing = self._fold_unlocked(page_index)
+            tier, role = admit_review_write(existing=existing, incoming=write)
+            admitted = ReviewWrite(actor=write.actor, provenance_tier=tier, eval_role=role)
+            yield admitted
+            self._append_unlocked(fd, page_index=page_index, kind=kind, write=admitted)
+        finally:
+            os.close(fd)
+
     def seal_eval(self, pages: Sequence[PageProvenance], split: DatasetSplit, *, actor: str) -> None:
         """Mark exported human-gold pages so a later silver write cannot enter them.
 
@@ -311,22 +326,34 @@ class LabelProvenanceLog:
         snapshot is not consulted. ``write_page`` must not call this log:
         the lock is not re-entrant. Train writes are checked and not sealed.
         """
+        self.commit_export_pages((page_index,), split=split, actor=actor, publish=lambda _plan: write_page())
+
+    def commit_export_pages(
+        self,
+        page_indices: Sequence[int],
+        *,
+        split: DatasetSplit,
+        actor: str,
+        publish: Callable[[ExportPlan], None],
+    ) -> None:
+        """Check every page against the live log before publishing and sealing."""
         fd = self._lock()
         try:
-            live = self._fold_unlocked(page_index)
-            plan_export((live,), split)
-            if split != "train" and live.eval_role not in (None, split):
+            pages = tuple(self._fold_unlocked(index) for index in page_indices)
+            plan = plan_export(pages, split)
+            if split != "train" and any(page.eval_role not in (None, split) for page in pages):
                 raise ProvenanceIsolationError("a sealed eval page cannot change split")
-            write_page()
-            if split in ("train", live.eval_role):
-                return
-            self._record_unlocked(
-                fd,
-                page_index=page_index,
-                kind="eval_seal",
-                write=ReviewWrite(actor=actor, provenance_tier="human_gold", eval_role=split),
-                sealing=True,
-            )
+            publish(plan)
+            if split != "train":
+                for page in pages:
+                    if page.eval_role != split:
+                        self._record_unlocked(
+                            fd,
+                            page_index=page.page_index,
+                            kind="eval_seal",
+                            write=ReviewWrite(actor=actor, provenance_tier="human_gold", eval_role=split),
+                            sealing=True,
+                        )
         finally:
             os.close(fd)
 
@@ -480,43 +507,27 @@ def _split(value: str) -> DatasetSplit:
     raise ProvenanceIsolationError("dataset_split must be train, validation, or test")
 
 
-def preview_stored_review(
-    *,
-    store: object,
-    page_index: int | None,
-    review: ReviewWrite | None,
-) -> ReviewWrite | None:
-    """Admit ``review`` for a node stamp. Does not append the log."""
-    if review is None:
-        return None
-    if page_index is None:
-        raise ProvenanceIsolationError("review provenance requires a page index")
-    project_dir = getattr(store, "project_dir", None)
-    if not isinstance(project_dir, Path):
-        raise ProvenanceIsolationError("review provenance requires a project directory")
-    existing = LabelProvenanceLog(project_dir).page_state(page_index)
-    tier, role = admit_review_write(existing=existing, incoming=review)
-    return ReviewWrite(actor=review.actor, provenance_tier=tier, eval_role=role)
-
-
-def commit_stored_review(
+@contextmanager
+def stored_review_mutation(
     *,
     store: object,
     page_index: int | None,
     kind: str,
     review: ReviewWrite | None,
-) -> ReviewWrite | None:
-    """Append ``review`` to the project log. ``None`` leaves OCR and job saves unstamped."""
+) -> Iterator[ReviewWrite | None]:
+    """Hold the provenance lock across a stamped store write, or allow an unstamped save."""
     if review is None:
-        return None
+        yield None
+        return
     if page_index is None:
         raise ProvenanceIsolationError("review provenance requires a page index")
     project_dir = getattr(store, "project_dir", None)
     if not isinstance(project_dir, Path):
         raise ProvenanceIsolationError("review provenance requires a project directory")
-    state = LabelProvenanceLog(project_dir).record(page_index=page_index, kind=kind, write=review)
-    tier = state.provenance_tier or review.provenance_tier
-    return ReviewWrite(actor=review.actor, provenance_tier=tier, eval_role=state.eval_role)
+    with LabelProvenanceLog(project_dir).review_mutation(
+        page_index=page_index, kind=kind, write=review
+    ) as stamp:
+        yield stamp
 
 
 def merge_node_extra(existing: object, write: ReviewWrite) -> dict[str, object]:
@@ -538,14 +549,13 @@ __all__ = [
     "ReviewWrite",
     "admit_review_write",
     "combine_tiers",
-    "commit_stored_review",
     "current_review_write",
     "fold_dataset_tier",
     "merge_node_extra",
     "parse_dataset_split",
     "plan_export",
-    "preview_stored_review",
     "push_review_write",
     "reset_review_write",
     "review_write_from_headers",
+    "stored_review_mutation",
 ]

@@ -29,6 +29,7 @@ Build these in this repository.
 - Execute the authorized labeler-side milestones of the
   [LLM-driven OCR book labeling plan](../plans/2026-12-16-llm-book-labeling.md)
   (`REQ-1`, `REQ-3`, `REQ-4`, `REQ-5`, and `REQ-7` Part 1).
+  The [subscription labeling runbook](../runbooks/llm-book-labeling.md) covers review and train-only export.
 - Finish suggestion accept and edit, and predecessor-based compensating undo, for the shipped typography journal. Phase
   one is in [typography review](../architecture/31-typography-review.md). The open design questions are in
   [`OPEN_QUESTIONS.md`](../../OPEN_QUESTIONS.md).
@@ -186,9 +187,6 @@ callback, which is listed under Next, not as a blocked product decision.
 - Choose the required double-review rate and promotion thresholds.
 - Choose the context window by pixel width, neighboring word count, or both.
 - Choose JSONL, Parquet, or a paired manifest for portable typography exports.
-- Settle the five LLM book-labeling policy decisions (silver-data training policy, first-pass labeling scope and
-  export gate, spend and model policy, book source priority, and orchestrator repository placement) recorded in the
-  [LLM-driven OCR book labeling plan](../plans/2026-12-16-llm-book-labeling.md).
 
 ## Legacy-unverified sweep
 

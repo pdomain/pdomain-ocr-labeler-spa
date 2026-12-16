@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import string
 import sys
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Never, final, override
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, Never, final, override
 from urllib.parse import quote
 
 import httpx
@@ -17,6 +20,68 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 _JSON = TypeAdapter[JsonValue](JsonValue)
+DEFAULT_BASE_URL = "http://127.0.0.1:12080"
+_IMAGE_COMMANDS = frozenset({"image", "crop"})
+
+
+@dataclass(frozen=True)
+class WorkflowRoute:
+    method: str
+    path: str
+    description: str
+
+    def parameters(self) -> tuple[str, ...]:
+        return tuple(name for _, name, _, _ in string.Formatter().parse(self.path) if name is not None)
+
+
+_PROJECT = "/api/projects/{project_id}"
+_PAGE = _PROJECT + "/pages/{page_index}"
+_WORD = _PAGE + "/words/{line_index}/{word_index}"
+_TEXT = _PAGE + "/typography/words/{word_id}/text-validation"
+WORKFLOW_ROUTES = {
+    "review-queue": WorkflowRoute("GET", _PROJECT + "/review-queue", "Read book review progress."),
+    "page-kinds": WorkflowRoute("GET", _PROJECT + "/page-kinds", "List proposed and confirmed page kinds."),
+    "propose-page-kinds": WorkflowRoute(
+        "POST", _PROJECT + "/propose-page-kinds", "Start page-kind proposals."
+    ),
+    "page-kinds-confirm": WorkflowRoute(
+        "POST", _PROJECT + "/page-kinds/confirm", "Confirm page kinds in bulk."
+    ),
+    "page-kind": WorkflowRoute("POST", _PAGE + "/page-kind", "Confirm a page kind."),
+    "source-text": WorkflowRoute("GET", _PAGE + "/source-text", "Read verified PGDP source text."),
+    "gt": WorkflowRoute("POST", _WORD + "/gt", "Set one word's ground truth."),
+    "gt-batch": WorkflowRoute("POST", _PAGE + "/words/gt-batch", "Apply batch ground truth and validation."),
+    "validate": WorkflowRoute("POST", _WORD + "/validated", "Set a word's validation state."),
+    "validate-batch": WorkflowRoute(
+        "POST", _PAGE + "/words/validate-batch", "Set validation for selected words."
+    ),
+    "glyph": WorkflowRoute("POST", _WORD + "/glyph-annotations", "Review a word's glyph annotations."),
+    "glyph-bulk": WorkflowRoute(
+        "POST", _PAGE + "/glyph-bulk-mark", "Preview or apply a page-wide glyph recipe."
+    ),
+    "typography-contract": WorkflowRoute(
+        "GET", "/api/typography/contract", "Read the inline typography taxonomy."
+    ),
+    "typography-review": WorkflowRoute(
+        "GET", _PAGE + "/typography/review", "Read page typography completeness."
+    ),
+    "typography-worklist": WorkflowRoute(
+        "GET", _PAGE + "/typography/worklist", "Read the imported typography worklist."
+    ),
+    "typography-text-head": WorkflowRoute("GET", _TEXT, "Read the imported word's text-validation head."),
+    "typography-text-validate": WorkflowRoute(
+        "POST", _TEXT, "Set imported text validation with its current head."
+    ),
+    "typography-batch": WorkflowRoute(
+        "POST", _PAGE + "/typography/corrections-batch", "Submit inline typography reviews."
+    ),
+    "ocr-all": WorkflowRoute("POST", _PROJECT + "/ocr-all", "Run OCR across selected or all pages."),
+    "save-all": WorkflowRoute("POST", _PROJECT + "/save-all", "Persist all loaded pages."),
+    "exports": WorkflowRoute("GET", _PROJECT + "/exports", "Read published exports."),
+    "image": WorkflowRoute("GET", _PAGE + "/image", "Inspect the page image."),
+    "crop": WorkflowRoute("GET", _PAGE + "/crop", "Inspect a word, line, region or pixel crop."),
+}
+
 _COMMANDS = (
     "state",
     "catalog",
@@ -41,6 +106,7 @@ _COMMANDS = (
     "job-wait",
     "cancel",
     "request",
+    *WORKFLOW_ROUTES,
 )
 
 
@@ -58,7 +124,7 @@ class ControlError(RuntimeError):
 class Options(BaseModel):
     command: str
     arguments: list[str] = Field(default_factory=list)
-    base_url: str = "http://127.0.0.1:8000"
+    base_url: str = DEFAULT_BASE_URL
     timeout: float = Field(default=30, gt=0, le=3600)
     wait: bool = False
     wait_ack: bool = False
@@ -69,7 +135,7 @@ class Options(BaseModel):
     page_index: int = Field(default=0, ge=0)
     request_id: str | None = None
     generation: int | None = Field(default=None, ge=0)
-    engine: str = "tesseract"
+    engine: str | None = None
     force: bool = False
     use_edited_image: bool = False
     viewer_id: str | None = None
@@ -83,6 +149,30 @@ class Options(BaseModel):
     disposition: str | None = None
     regions_only: bool = False
     json_body: str | None = None
+    json_file: Path | None = None
+    body: dict[str, JsonValue] | None = None
+    all_pages: bool = False
+    actor: str | None = None
+    provenance_tier: Literal["human_gold", "llm_silver", "mixed"] | None = None
+    eval_role: Literal["train", "validation", "test"] | None = None
+    line_index: int | None = Field(default=None, ge=0)
+    word_index: int | None = Field(default=None, ge=0)
+    bbox: str | None = None
+    padding: int | None = Field(default=None, ge=0, le=500)
+    width: int | None = Field(default=None, ge=1, le=8000)
+    image_format: Literal["jpeg", "png"] | None = None
+    output: Path | None = None
+
+    def provenance_headers(self) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in (
+                ("X-Label-Actor", self.actor),
+                ("X-Provenance-Tier", self.provenance_tier),
+                ("X-Eval-Role", self.eval_role),
+            )
+            if value is not None
+        }
 
 
 class JSONArgumentParser(argparse.ArgumentParser):
@@ -99,17 +189,40 @@ class RequestSpec:
     params: dict[str, str | int] | None = None
 
 
+@dataclass(frozen=True)
+class ImageResult:
+    content: bytes
+    mime_type: str
+    crop_box: str | None
+    image_size: str | None
+
+    def json_output(self, output: Path | None) -> dict[str, JsonValue]:
+        result: dict[str, JsonValue] = {
+            "mime_type": self.mime_type,
+            "crop_box": self.crop_box,
+            "image_size": self.image_size,
+        }
+        if output is None:
+            result["data"] = base64.b64encode(self.content).decode("ascii")
+        else:
+            _ = output.write_bytes(self.content)
+            result["path"] = str(output)
+        return result
+
+
 def parse_options(argv: Sequence[str] | None = None) -> Options:
     parser = JSONArgumentParser(prog="pdomain-ocr-labeler-control")
     _ = parser.add_argument("--base-url", default=argparse.SUPPRESS)
     _ = parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
     subparsers = parser.add_subparsers(dest="command", required=True)
     for name in _COMMANDS:
-        sub = subparsers.add_parser(name)
+        route = WORKFLOW_ROUTES.get(name)
+        description = route.description if route is not None else None
+        sub = subparsers.add_parser(name, help=description, description=description)
         _ = sub.add_argument("arguments", nargs="*")
         _ = sub.add_argument("--base-url", default=argparse.SUPPRESS)
         _ = sub.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
-        for flag in ("wait", "wait-ack", "force", "use-edited-image", "regions-only"):
+        for flag in ("wait", "wait-ack", "force", "use-edited-image", "regions-only", "all-pages"):
             _ = sub.add_argument("--" + flag, action="store_true")
         for flag in (
             "query",
@@ -123,16 +236,36 @@ def parse_options(argv: Sequence[str] | None = None) -> Options:
             "alignment-id",
             "alignment-group-id",
             "disposition",
+            "actor",
+            "bbox",
         ):
             _ = sub.add_argument("--" + flag, default=argparse.SUPPRESS)
-        for flag in ("limit", "offset", "page-index", "generation"):
+        for flag in (
+            "limit",
+            "offset",
+            "page-index",
+            "generation",
+            "line-index",
+            "word-index",
+            "padding",
+            "width",
+        ):
             _ = sub.add_argument("--" + flag, type=int, default=argparse.SUPPRESS)
         _ = sub.add_argument("--result-id", dest="alignment_id", default=argparse.SUPPRESS)
         _ = sub.add_argument("--decision", dest="disposition", default=argparse.SUPPRESS)
         _ = sub.add_argument("--page", action="append", default=[])
         _ = sub.add_argument("--word-id", action="append", default=[])
-        _ = sub.add_argument("--json", dest="json_body")
-    return Options.model_validate(vars(parser.parse_args(argv)))
+        _ = sub.add_argument("--provenance-tier", choices=("human_gold", "llm_silver", "mixed"))
+        _ = sub.add_argument("--eval-role", choices=("train", "validation", "test"))
+        _ = sub.add_argument("--image-format", choices=("jpeg", "png"))
+        _ = sub.add_argument("--output", type=Path)
+        payload = sub.add_mutually_exclusive_group()
+        _ = payload.add_argument("--json", dest="json_body")
+        _ = payload.add_argument("--json-file", type=Path)
+    options = Options.model_validate(vars(parser.parse_args(argv)))
+    if options.output is not None and options.command not in _IMAGE_COMMANDS:
+        raise ControlError("--output applies to image and crop", error="invalid_arguments")
+    return options
 
 
 def _argument(options: Options, index: int) -> str:
@@ -143,14 +276,77 @@ def _argument(options: Options, index: int) -> str:
     return options.arguments[index]
 
 
+def _read_body(options: Options) -> dict[str, JsonValue] | None:
+    raw = options.json_file.read_bytes() if options.json_file is not None else options.json_body
+    if raw is None:
+        return options.body
+    parsed = _JSON.validate_json(raw)
+    if not isinstance(parsed, dict):
+        raise ControlError("JSON body must be an object", error="invalid_arguments")
+    return parsed
+
+
+def _image_params(options: Options) -> dict[str, str | int]:
+    params: dict[str, str | int] = {}
+    if options.width is not None:
+        params["w"] = options.width
+    if options.command == "crop":
+        if len(options.word_id) > 1:
+            raise ControlError("crop accepts one --word-id", error="invalid_arguments")
+        crop_fields = (
+            ("word_id", options.word_id[0] if options.word_id else None),
+            ("region_id", options.region_id),
+            ("line_index", options.line_index),
+            ("word_index", options.word_index),
+            ("bbox", options.bbox),
+            ("padding", options.padding),
+            ("format", options.image_format),
+        )
+        params.update({key: value for key, value in crop_fields if value is not None})
+    return params
+
+
+def _workflow_request(
+    options: Options, route: WorkflowRoute, body: dict[str, JsonValue] | None
+) -> RequestSpec:
+    parameters = route.parameters()
+    if len(options.arguments) != len(parameters):
+        raise ControlError(
+            f"{options.command} expects {' '.join(parameters) or 'no positional arguments'}",
+            error="invalid_arguments",
+        )
+    segments: dict[str, str] = {}
+    for name, value in zip(parameters, options.arguments, strict=True):
+        if name.endswith("_index") and (not value.isascii() or not value.isdecimal()):
+            raise ControlError(f"{name} must be a nonnegative integer", error="invalid_arguments")
+        segments[name] = _path_segment(value)
+    if options.command == "ocr-all":
+        settings: dict[str, JsonValue] = {}
+        if options.force:
+            settings["force"] = True
+        if options.engine is not None:
+            settings["engine"] = options.engine
+        body = {**settings, **(body or {})}
+    return RequestSpec(
+        route.method,
+        route.path.format(**segments),
+        body,
+        _image_params(options) if options.command in _IMAGE_COMMANDS else None,
+    )
+
+
+def _path_segment(value: str) -> str:
+    if value in {"", ".", ".."}:
+        raise ControlError("invalid empty or relative path segment", error="invalid_arguments")
+    return quote(value, safe="")
+
+
 def build_request(options: Options) -> RequestSpec:
     command = options.command
-    extra: dict[str, JsonValue] = {}
-    if options.json_body is not None:
-        parsed = _JSON.validate_json(options.json_body)
-        if not isinstance(parsed, dict):
-            raise ControlError("--json must be an object", error="invalid_arguments")
-        extra = parsed
+    body = _read_body(options)
+    route = WORKFLOW_ROUTES.get(command)
+    if route is not None:
+        return _workflow_request(options, route, body)
     if command == "state":
         return RequestSpec("GET", "/api/automation/state")
     if command == "catalog":
@@ -165,13 +361,14 @@ def build_request(options: Options) -> RequestSpec:
     if command == "catalog-pages":
         return RequestSpec(
             "GET",
-            f"/api/pgdp/projects/{quote(_argument(options, 0), safe='')}/pages",
+            f"/api/pgdp/projects/{_path_segment(_argument(options, 0))}/pages",
             params={"limit": options.limit, "offset": options.offset},
         )
     if command == "prepare":
-        if not options.request_id or not options.page:
+        if not options.request_id or options.all_pages == bool(options.page):
             raise ControlError(
-                "prepare requires --request-id and at least one --page", error="invalid_arguments"
+                "prepare requires --request-id and either --all-pages or at least one --page",
+                error="invalid_arguments",
             )
         return RequestSpec(
             "POST",
@@ -181,6 +378,7 @@ def build_request(options: Options) -> RequestSpec:
                     "project_id": _argument(options, 0),
                     "page_keys": options.page,
                     "request_id": options.request_id,
+                    **({"all_pages": True} if options.all_pages else {}),
                 }
             ),
         )
@@ -217,7 +415,7 @@ def build_request(options: Options) -> RequestSpec:
             ),
         )
     if command in {"job", "job-wait", "cancel"}:
-        path = "/api/jobs/" + quote(_argument(options, 0), safe="")
+        path = "/api/jobs/" + _path_segment(_argument(options, 0))
         return RequestSpec(
             "POST" if command == "cancel" else "GET", path + ("/cancel" if command == "cancel" else "")
         )
@@ -225,8 +423,13 @@ def build_request(options: Options) -> RequestSpec:
         path = _argument(options, 1)
         if not path.startswith("/api/"):
             raise ControlError("raw request path must start /api/", error="invalid_arguments")
-        return RequestSpec(_argument(options, 0).upper(), path, extra if options.json_body else None)
-    project = quote(_argument(options, 0), safe="")
+        return RequestSpec(_argument(options, 0).upper(), path, body)
+    return _project_request(options, body or {})
+
+
+def _project_request(options: Options, extra: dict[str, JsonValue]) -> RequestSpec:
+    command = options.command
+    project = _path_segment(_argument(options, 0))
     base = f"/api/projects/{project}"
     if command == "propose":
         return RequestSpec("POST", base + "/regions/propose", extra)
@@ -242,7 +445,7 @@ def build_request(options: Options) -> RequestSpec:
             },
         )
     index = _argument(options, 1)
-    if not index.isdigit():
+    if not index.isascii() or not index.isdecimal():
         raise ControlError("page index must be a nonnegative integer", error="invalid_arguments")
     page = base + "/pages/" + index
     if command == "page":
@@ -251,7 +454,11 @@ def build_request(options: Options) -> RequestSpec:
         return RequestSpec(
             "POST",
             page + "/reload-ocr",
-            {"engine": options.engine, "force": options.force, "use_edited_image": options.use_edited_image},
+            {
+                "engine": options.engine or "tesseract",
+                "force": options.force,
+                "use_edited_image": options.use_edited_image,
+            },
         )
     if command == "align":
         if not options.request_id or options.generation is None:
@@ -275,7 +482,7 @@ def build_request(options: Options) -> RequestSpec:
             )
         return RequestSpec(
             "PATCH",
-            page + "/source-alignment/groups/" + quote(_argument(options, 2), safe=""),
+            page + "/source-alignment/groups/" + _path_segment(_argument(options, 2)),
             {
                 **extra,
                 "result_id": options.alignment_id,
@@ -292,10 +499,10 @@ def build_request(options: Options) -> RequestSpec:
                 "region-review action must be accept, reject or unreject", error="invalid_arguments"
             )
         return RequestSpec(
-            "POST", page + "/regions/proposals/" + quote(_argument(options, 2), safe="") + "/" + action, extra
+            "POST", page + "/regions/proposals/" + _path_segment(_argument(options, 2)) + "/" + action, extra
         )
     if command == "region-edit":
-        return RequestSpec("PATCH", page + "/regions/" + quote(_argument(options, 2), safe=""), extra)
+        return RequestSpec("PATCH", page + "/regions/" + _path_segment(_argument(options, 2)), extra)
     if command == "save":
         return RequestSpec("POST", page + "/save", {"generation": options.generation})
     if command == "reload":
@@ -311,23 +518,33 @@ class ControlClient:
     def request(
         self, method: str, path: str, body: JsonValue = None, *, params: dict[str, str | int] | None = None
     ) -> JsonValue:
+        return self._json_response(self._send(RequestSpec(method, path, body, params)))
+
+    def _send(self, spec: RequestSpec, *, headers: dict[str, str] | None = None) -> httpx.Response:
         try:
-            response = self.client.request(method, path, json=body, params=params)
+            return self.client.request(
+                spec.method, spec.path, json=spec.body, params=spec.params, headers=headers
+            )
         except httpx.HTTPError as exc:
             raise ControlError(
                 f"HTTP transport failed; request outcome may be uncertain: {exc}", error="transport_error"
             ) from exc
+
+    @staticmethod
+    def _json_response(response: httpx.Response) -> JsonValue:
+        if response.is_success and not response.content:
+            return None
         try:
             data = _JSON.validate_json(response.content)
         except ValidationError as exc:
             raise ControlError(
-                "server returned invalid JSON",
-                error="invalid_response",
+                "API request failed" if response.is_error else "server returned invalid JSON",
+                error="http_error" if response.is_error else "invalid_response",
                 details={"status": response.status_code},
             ) from exc
         if response.is_error:
             if isinstance(data, dict):
-                message = data.get("message")
+                message = data.get("message") or data.get("detail")
                 error = data.get("error")
                 raise ControlError(
                     message if isinstance(message, str) else "API request failed",
@@ -345,6 +562,25 @@ class ControlClient:
             )
         return data
 
+    @classmethod
+    def _image_response(cls, response: httpx.Response) -> ImageResult:
+        if response.is_error:
+            _ = cls._json_response(response)
+        headers = dict(response.headers)
+        mime_type = headers.get("content-type", "").split(";", 1)[0]
+        if not response.is_success or mime_type not in {"image/jpeg", "image/png"} or not response.content:
+            raise ControlError(
+                "server did not return a JPEG or PNG image",
+                error="invalid_response",
+                details={"status": response.status_code, "mime_type": mime_type},
+            )
+        return ImageResult(
+            response.content,
+            mime_type,
+            headers.get("x-crop-box"),
+            headers.get("x-image-size"),
+        )
+
     def wait_job(self, job_id: str, *, timeout: float) -> dict[str, JsonValue]:
         deadline = time.monotonic() + timeout
         while True:
@@ -357,7 +593,7 @@ class ControlClient:
                 )
             # Each HTTP poll is bounded by the remaining overall wait budget.
             self.client.timeout = httpx.Timeout(min(remaining, 30))
-            result = self.request("GET", "/api/jobs/" + quote(job_id, safe=""))
+            result = self.request("GET", "/api/jobs/" + _path_segment(job_id))
             if not isinstance(result, dict):
                 raise ControlError("job response must be an object", error="invalid_response")
             status = result.get("status")
@@ -372,12 +608,15 @@ class ControlClient:
                 )
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
-    def execute(self, options: Options) -> JsonValue:
+    def execute(self, options: Options) -> JsonValue | ImageResult:
         spec = build_request(options)
         if options.command == "job-wait":
             return self.wait_job(_argument(options, 0), timeout=options.timeout)
         deadline = time.monotonic() + options.timeout
-        result = self.request(spec.method, spec.path, spec.body, params=spec.params)
+        response = self._send(spec, headers=options.provenance_headers())
+        if options.command in _IMAGE_COMMANDS:
+            return self._image_response(response)
+        result = self._json_response(response)
         if options.wait and isinstance(result, dict):
             job_id = result.get("job_id") or result.get("page_load_job_id")
             if isinstance(job_id, str):
@@ -388,33 +627,33 @@ class ControlClient:
             if options.command == "page" and isinstance(result, dict) and result.get("page_load_error"):
                 raise ControlError("page loading failed", error="page_load_error", details=result)
         if options.wait_ack and options.command == "view" and isinstance(result, dict):
-            desired = result.get("desired")
-            sequence = desired.get("command_seq") if isinstance(desired, dict) else None
-            while True:
-                if time.monotonic() >= deadline:
-                    raise ControlError(
-                        "viewer acknowledgement timed out", error="wait_timeout", details=result
-                    )
-                self.client.timeout = httpx.Timeout(max(0.001, deadline - time.monotonic()))
-                result = self.request(
-                    "GET", "/api/automation/view", params={"viewer_id": options.viewer_id or ""}
-                )
-                if not isinstance(result, dict):
-                    raise ControlError("viewer response must be an object", error="invalid_response")
-                acknowledged = result.get("acknowledged")
-                if (
-                    not result.get("pending")
-                    and isinstance(acknowledged, dict)
-                    and acknowledged.get("command_seq") == sequence
-                ):
-                    return result
-                desired = result.get("desired")
-                if isinstance(desired, dict) and desired.get("command_seq") != sequence:
-                    raise ControlError(
-                        "viewer command was superseded", error="viewer_superseded", details=result
-                    )
-                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            return self._wait_view_ack(options.viewer_id or "", result, deadline=deadline)
         return result
+
+    def _wait_view_ack(
+        self, viewer_id: str, result: dict[str, JsonValue], *, deadline: float
+    ) -> dict[str, JsonValue]:
+        desired = result.get("desired")
+        sequence = desired.get("command_seq") if isinstance(desired, dict) else None
+        while True:
+            if time.monotonic() >= deadline:
+                raise ControlError("viewer acknowledgement timed out", error="wait_timeout", details=result)
+            self.client.timeout = httpx.Timeout(max(0.001, deadline - time.monotonic()))
+            polled = self.request("GET", "/api/automation/view", params={"viewer_id": viewer_id})
+            if not isinstance(polled, dict):
+                raise ControlError("viewer response must be an object", error="invalid_response")
+            result = polled
+            acknowledged = result.get("acknowledged")
+            if (
+                not result.get("pending")
+                and isinstance(acknowledged, dict)
+                and acknowledged.get("command_seq") == sequence
+            ):
+                return result
+            desired = result.get("desired")
+            if isinstance(desired, dict) and desired.get("command_seq") != sequence:
+                raise ControlError("viewer command was superseded", error="viewer_superseded", details=result)
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -422,8 +661,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         options = parse_options(argv)
         with httpx.Client(base_url=options.base_url.rstrip("/"), timeout=options.timeout) as client:
             result = ControlClient(client).execute(options)
+        if isinstance(result, ImageResult):
+            result = result.json_output(options.output)
     except ControlError as exc:
         _ = sys.stdout.write(json.dumps(exc.envelope(), ensure_ascii=False) + "\n")
+        return 1
+    except OSError as exc:
+        _ = sys.stdout.write(json.dumps(ControlError(str(exc), error="file_error").envelope()) + "\n")
         return 1
     except (ValidationError, ValueError) as exc:
         _ = sys.stdout.write(
