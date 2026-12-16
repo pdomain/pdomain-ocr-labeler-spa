@@ -42,6 +42,7 @@ const CANCELLABLE = new Set<JobType>([
   "auto_rotate_all",
   "propose_page_kinds",
   "propose_regions",
+  "ocr_all",
 ]);
 
 /** Job type that has cancel button but with "best-effort" warning. */

@@ -126,6 +126,16 @@ def _build_public_result(job: Job) -> PublicJobResult:
         result["skipped_pages"] = job.payload["skipped_pages"]
     if "skipped_indices" in job.payload:
         result["skipped_indices"] = job.payload["skipped_indices"]
+    if "failures" in job.result:
+        result["failures"] = job.result["failures"]
+    if "skipped_pages" in job.result:
+        result["skipped_pages"] = job.result["skipped_pages"]
+    if "skipped_indices" in job.result:
+        result["skipped_indices"] = job.result["skipped_indices"]
+    if "ocr_pages" in job.result:
+        result["ocr_pages"] = job.result["ocr_pages"]
+    if "failed_pages" in job.result:
+        result["failed_pages"] = job.result["failed_pages"]
     if "refined" in job.payload:
         result["refined"] = job.payload["refined"]
     if "run_id" in job.payload:
@@ -220,7 +230,7 @@ class LabelingPageLease(Protocol):
 # against the handlers registered below: ``reload_ocr.py``, ``rotate.py``,
 # ``auto_rotate_all.py``, and ``load_page.py`` each call ``loader.run_ocr``;
 # ``save_project`` / ``export`` / ``refine_bboxes`` do not.
-_OCR_HEAVY_JOB_TYPES = frozenset({"reload_ocr", "rotate_page", "auto_rotate_all", "load_page"})
+_OCR_HEAVY_JOB_TYPES = frozenset({"reload_ocr", "rotate_page", "auto_rotate_all", "load_page", "ocr_all"})
 
 
 class JobRunner:
@@ -686,6 +696,13 @@ async def _handle_source_alignment(runner: JobRunner, job: Job) -> None:
     await handle_source_alignment(runner, job)
 
 
+async def _handle_ocr_all(runner: JobRunner, job: Job) -> None:
+    """Book-wide OCR handler — delegates to ``core/jobs/handlers/ocr_all``."""
+    from .handlers.ocr_all import handle_ocr_all  # lazy import
+
+    await handle_ocr_all(runner, job)
+
+
 _HANDLERS: dict[str, Handler] = {
     "reload_ocr": _handle_reload_ocr,
     "save_project": _handle_save_project,
@@ -698,6 +715,7 @@ _HANDLERS: dict[str, Handler] = {
     "load_page": _handle_load_page,
     "prepare_pgdp": _handle_prepare_pgdp,
     "source_alignment": _handle_source_alignment,
+    "ocr_all": _handle_ocr_all,
 }
 
 

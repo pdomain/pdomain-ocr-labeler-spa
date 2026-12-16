@@ -357,6 +357,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/ocr-all": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ocr All
+         * @description ``POST /api/projects/{id}/ocr-all`` → ``202 {job_id}`` — REQ-3 book-wide OCR.
+         *
+         *     Enqueues an ``ocr_all`` background job that runs OCR across every targeted
+         *     page in the active project. When ``force=False`` (default), pages already
+         *     in memory or warm in the page store are skipped.
+         */
+        post: operations["ocr_all_pages"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/fs/ls": {
         parameters: {
             query?: never;
@@ -766,6 +790,31 @@ export interface paths {
          *       (corrupt bytes, OOM, permission error, etc.).
          */
         get: operations["get_page_image_api_projects__project_id__pages__page_index__image_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/pages/{page_index}/crop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Page Crop
+         * @description ``GET /api/projects/{id}/pages/{idx}/crop`` — serve a cropped page region.
+         *
+         *     Supports word (``line_index`` + ``word_index`` or ``word_id``), line
+         *     (``line_index``), confirmed region (``region_id``), or explicit pixel
+         *     bounding box (``bbox=x,y,width,height``) targets with symmetric ``padding``
+         *     clamped to source image bounds.
+         */
+        get: operations["get_page_crop"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1184,6 +1233,31 @@ export interface paths {
          *     event-store write (spec §13).
          */
         post: operations["update_word_ground_truth_api_projects__project_id__pages__page_index__words__line_index___word_index__gt_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/pages/{page_index}/words/gt-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Update Words Ground Truth Batch
+         * @description ``POST .../words/gt-batch`` — atomically update ground-truth text for many words.
+         *
+         *     Validates all ``(line_index, word_index)`` targets and rejects duplicate
+         *     targets before applying any edit so a bad entry never leaves the page
+         *     partially updated. Applies all text (and optional validation) changes under
+         *     one page lock, one generation bump, and one event-store persist.
+         */
+        post: operations["update_words_ground_truth_batch"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2044,6 +2118,26 @@ export interface paths {
          * @description Append canonical intent against the current server-derived head.
          */
         post: operations["append_typography_correction_api_projects__project_id__pages__page_index__typography_words__word_id__corrections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/pages/{page_index}/typography/corrections-batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Append Typography Corrections Batch
+         * @description Atomically append per-word typography overrides and optional regular confirmations.
+         */
+        post: operations["append_typography_corrections_batch"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4499,6 +4593,10 @@ export interface components {
             skipped_pages?: number;
             /** Skipped Indices */
             skipped_indices?: number[];
+            /** Ocr Pages */
+            ocr_pages?: number;
+            /** Failed Pages */
+            failed_pages?: number;
             /** Refined */
             refined?: number;
             /** Run Id */
@@ -4574,7 +4672,7 @@ export interface components {
          *     handler has no matching member (or vice versa).
          * @enum {string}
          */
-        JobType: "reload_ocr" | "prepare_pgdp" | "source_alignment" | "save_project" | "export" | "rotate_page" | "auto_rotate_all" | "refine_bboxes" | "propose_page_kinds" | "propose_regions" | "load_page";
+        JobType: "reload_ocr" | "prepare_pgdp" | "source_alignment" | "save_project" | "export" | "rotate_page" | "auto_rotate_all" | "refine_bboxes" | "propose_page_kinds" | "propose_regions" | "load_page" | "ocr_all";
         JsonValue: unknown;
         /**
          * JumpRequest
@@ -5492,6 +5590,29 @@ export interface components {
             is_default: boolean;
             /** Weights Id */
             weights_id?: string | null;
+        };
+        /**
+         * OcrAllRequest
+         * @description Body for ``POST /api/projects/{id}/ocr-all`` — REQ-3 book-wide OCR job.
+         */
+        OcrAllRequest: {
+            /**
+             * Force
+             * @default false
+             */
+            force: boolean;
+            /** Page Indices */
+            page_indices?: number[] | null;
+            /** Engine */
+            engine?: ("local_doctr" | "tesseract") | null;
+        };
+        /**
+         * OcrAllResponse
+         * @description Response for ``POST /api/projects/{id}/ocr-all`` → 202.
+         */
+        OcrAllResponse: {
+            /** Job Id */
+            job_id: string;
         };
         /** OcrWordReference */
         OcrWordReference: {
@@ -7351,6 +7472,57 @@ export interface components {
             validated?: boolean | null;
         };
         /**
+         * TypographyBatchOverrideItem
+         * @description One per-word override inside ``POST .../typography/corrections-batch``.
+         */
+        TypographyBatchOverrideItem: {
+            /** Word Id */
+            word_id: string;
+            /** @default approved_edit */
+            decision: components["schemas"]["CorrectionDecision"];
+            /**
+             * Spans
+             * @default []
+             */
+            spans: components["schemas"]["TypographyBatchSpanInput"][];
+            /** Label States */
+            label_states?: {
+                [key: string]: components["schemas"]["LabelState"];
+            } | null;
+            /** Correction Id */
+            correction_id?: string | null;
+            metadata?: components["schemas"]["TypographyReviewMetadata"] | null;
+            /**
+             * Source Evidence Ids
+             * @default [
+             *       "labeler-batch-review"
+             *     ]
+             */
+            source_evidence_ids: string[];
+        };
+        /**
+         * TypographyBatchSpanInput
+         * @description Concise span override inside ``POST .../typography/corrections-batch``.
+         */
+        TypographyBatchSpanInput: {
+            /** Label */
+            label: string;
+            /** Start */
+            start?: number | null;
+            /** End */
+            end?: number | null;
+            /** Span Id */
+            span_id?: string | null;
+            /** @default human */
+            label_source: components["schemas"]["LabelSource"];
+            /** @default gold */
+            confidence_tier: components["schemas"]["ConfidenceTier"];
+            /** Alignment Evidence Id */
+            alignment_evidence_id?: string | null;
+            /** Prediction Id */
+            prediction_id?: string | null;
+        };
+        /**
          * TypographyContractDescriptor
          * @description Runtime descriptor plus nullable fields that publish canonical schemas.
          */
@@ -7408,6 +7580,62 @@ export interface components {
             decision: components["schemas"]["CorrectionDecision"];
             replacement: components["schemas"]["WordTypography-Output"] | null;
             metadata?: components["schemas"]["TypographyReviewMetadata"] | null;
+        };
+        /**
+         * TypographyCorrectionBatchRequest
+         * @description Body for ``POST .../typography/corrections-batch``.
+         */
+        TypographyCorrectionBatchRequest: {
+            /**
+             * Overrides
+             * @default []
+             */
+            overrides: components["schemas"]["TypographyBatchOverrideItem"][];
+            /**
+             * Mark Remaining Regular
+             * @default false
+             */
+            mark_remaining_regular: boolean;
+            /**
+             * Skip Already Reviewed
+             * @default true
+             */
+            skip_already_reviewed: boolean;
+            /**
+             * Labeler Id
+             * @default local
+             */
+            labeler_id: string;
+            /** Taxonomy Version */
+            taxonomy_version?: string | null;
+            /** Taxonomy Hash */
+            taxonomy_hash?: string | null;
+            /** Grapheme Map Version */
+            grapheme_map_version?: string | null;
+            metadata?: components["schemas"]["TypographyReviewMetadata"] | null;
+        };
+        /**
+         * TypographyCorrectionBatchResponse
+         * @description Summary plus refreshed page review state after a batch typography write.
+         */
+        TypographyCorrectionBatchResponse: {
+            /** Project Id */
+            project_id: string;
+            /** Page Index */
+            page_index: number;
+            /** Logical Page Id */
+            logical_page_id: string;
+            /** Applied Count */
+            applied_count: number;
+            /** Regular Marked Count */
+            regular_marked_count: number;
+            /** Override Count */
+            override_count: number;
+            /** Skipped Count */
+            skipped_count: number;
+            /** Applied Word Ids */
+            applied_word_ids: string[];
+            review: components["schemas"]["TypographyPageReviewResponse"];
         };
         /**
          * TypographyCorrectionSubmission
@@ -7693,6 +7921,19 @@ export interface components {
             selection: components["schemas"]["Selection"];
         };
         /**
+         * UpdateWordGroundTruthBatchRequest
+         * @description Body for ``POST .../words/gt-batch`` — atomic batch word GT edits.
+         */
+        UpdateWordGroundTruthBatchRequest: {
+            /** Edits */
+            edits?: components["schemas"]["WordGroundTruthBatchItem"][];
+            /**
+             * Validate Updated
+             * @default false
+             */
+            validate_updated: boolean;
+        };
+        /**
          * UpdateWordGroundTruthRequest
          * @description Spec §2 line 285.
          */
@@ -7904,6 +8145,20 @@ export interface components {
             /** Transform Id */
             transform_id: string;
             source_orientation: components["schemas"]["SourceOrientation"];
+        };
+        /**
+         * WordGroundTruthBatchItem
+         * @description One word ground-truth edit inside ``POST .../words/gt-batch``.
+         */
+        WordGroundTruthBatchItem: {
+            /** Line Index */
+            line_index: number;
+            /** Word Index */
+            word_index: number;
+            /** Text */
+            text: string;
+            /** Validated */
+            validated?: boolean | null;
         };
         /**
          * WordMatch
@@ -8412,6 +8667,41 @@ export interface operations {
             };
         };
     };
+    ocr_all_pages: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["OcrAllRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OcrAllResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_directory_api_fs_ls_get: {
         parameters: {
             query?: {
@@ -8794,6 +9084,74 @@ export interface operations {
                 };
             };
             /** @description image_corrupt — file present but unreadable */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_page_crop: {
+        parameters: {
+            query?: {
+                /** @description 0-based line index (line crop, or word crop with word_index). */
+                line_index?: number | null;
+                /** @description 0-based word index within line_index. */
+                word_index?: number | null;
+                /** @description Stable word identifier on this page. */
+                word_id?: string | null;
+                /** @description Confirmed region identifier on this page. */
+                region_id?: string | null;
+                /** @description Explicit source-pixel box 'x,y,width,height'. */
+                bbox?: string | null;
+                /** @description Symmetric pixel padding clamped to page bounds. */
+                padding?: number;
+                /** @description Output image format. */
+                format?: "jpeg" | "png";
+                /** @description Optional target width in pixels. */
+                w?: number | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+                page_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cropped JPEG or PNG image of the requested word, line, region, or pixel bbox. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/jpeg": unknown;
+                    "image/png": unknown;
+                };
+            };
+            /** @description invalid_crop_target | invalid_bbox | page_not_loaded */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description project_not_found | page_not_found | image_not_found | word_not_found | line_not_found | region_not_found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description image_corrupt | crop_bbox_missing */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -9282,6 +9640,42 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["UpdateWordGroundTruthRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PagePayload"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_words_ground_truth_batch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                page_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateWordGroundTruthBatchRequest"];
             };
         };
         responses: {
@@ -10319,6 +10713,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TypographyHeadResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    append_typography_corrections_batch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                page_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TypographyCorrectionBatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TypographyCorrectionBatchResponse"];
                 };
             };
             /** @description Validation Error */

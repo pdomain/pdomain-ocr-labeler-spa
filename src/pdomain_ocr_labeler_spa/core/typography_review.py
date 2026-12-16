@@ -29,7 +29,7 @@ from pdomain_book_tools.typography import (
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Sequence
 
 _PAGE_ID_NAMESPACE = UUID("87638c97-711a-536d-80d2-6963f85ef543")
 
@@ -451,6 +451,20 @@ def typography_reviewed(
     )
 
 
+@dataclass(frozen=True)
+class TypographyAppendEntry:
+    """One validated correction and optional portable artifacts for batch append."""
+
+    correction: TypographyCorrection
+    current: TypographyBinding
+    replacement_artifacts: tuple[ReplacementArtifact, ...] = ()
+    page_geometry: PageGeometry | None = None
+    geometry: tuple[WordGeometry, ...] | None = None
+    model_runs: tuple[ModelRun, ...] = ()
+    coordinate_transforms: tuple[CoordinateTransform, ...] = ()
+    artifact_payloads: tuple[tuple[ReplacementArtifact, bytes], ...] = ()
+
+
 @final
 class TypographyCorrectionLog:
     """Project-local JSONL journal of immutable canonical corrections.
@@ -492,6 +506,31 @@ class TypographyCorrectionLog:
         artifact_payloads: tuple[tuple[ReplacementArtifact, bytes], ...] = (),
     ) -> None:
         """Validate current bindings and durably append one correction."""
+        self.append_batch(
+            (
+                TypographyAppendEntry(
+                    correction=correction,
+                    current=current,
+                    replacement_artifacts=replacement_artifacts,
+                    page_geometry=page_geometry,
+                    geometry=geometry,
+                    model_runs=model_runs,
+                    coordinate_transforms=coordinate_transforms,
+                    artifact_payloads=artifact_payloads,
+                ),
+            ),
+            logical_page_id=logical_page_id,
+        )
+
+    def append_batch(
+        self,
+        entries: Sequence[TypographyAppendEntry],
+        *,
+        logical_page_id: str,
+    ) -> None:
+        """Atomically validate and durably append a sequence of corrections."""
+        if not entries:
+            return
         parent_descriptor = self._open_journal_directory(create=True)
         try:
             descriptor, created = self._open_regular_file(
@@ -512,36 +551,57 @@ class TypographyCorrectionLog:
                 recover_trailing=True,
                 parent_descriptor=parent_descriptor,
             )
-            page_id = logical_page_id
-            self._validate_append(
-                correction,
-                logical_page_id=page_id,
-                current=current,
-                records=records,
-            )
-            for artifact, artifact_payload in artifact_payloads:
-                self._publish_artifact_locked(parent_descriptor, artifact, artifact_payload)
-            if needs_newline:
-                self._write_all(descriptor, b"\n")
-            payload = (
-                json.dumps(
-                    TypographyJournalEnvelope(
-                        logical_page_id=page_id,
-                        correction=correction,
-                        replacement_artifacts=replacement_artifacts,
-                        page_geometry=page_geometry,
-                        geometry=geometry,
-                        model_runs=model_runs,
-                        coordinate_transforms=coordinate_transforms,
-                    ).model_dump(mode="json"),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
+            envelopes: list[TypographyJournalEnvelope] = []
+            seen_artifacts: dict[str, tuple[ReplacementArtifact, bytes]] = {}
+            for entry in entries:
+                self._validate_append(
+                    entry.correction,
+                    logical_page_id=logical_page_id,
+                    current=entry.current,
+                    records=records,
                 )
-                + "\n"
-            ).encode()
-            self._write_all(descriptor, payload)
-            os.fsync(descriptor)
+                envelope = TypographyJournalEnvelope(
+                    logical_page_id=logical_page_id,
+                    correction=entry.correction,
+                    replacement_artifacts=entry.replacement_artifacts,
+                    page_geometry=entry.page_geometry,
+                    geometry=entry.geometry,
+                    model_runs=entry.model_runs,
+                    coordinate_transforms=entry.coordinate_transforms,
+                )
+                records.append(envelope)
+                envelopes.append(envelope)
+                for artifact, artifact_payload in entry.artifact_payloads:
+                    prior = seen_artifacts.get(artifact.sha256)
+                    if prior is not None and prior[1] != artifact_payload:
+                        raise ValueError("content-addressed artifact conflict")
+                    seen_artifacts[artifact.sha256] = (artifact, artifact_payload)
+
+            for artifact, artifact_payload in seen_artifacts.values():
+                self._publish_artifact_locked(parent_descriptor, artifact, artifact_payload)
+
+            chunks: list[bytes] = [b"\n"] if needs_newline else []
+            chunks.extend(
+                (
+                    json.dumps(
+                        envelope.model_dump(mode="json"),
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                ).encode()
+                for envelope in envelopes
+            )
+            start_offset = os.fstat(descriptor).st_size
+            try:
+                self._write_all(descriptor, b"".join(chunks))
+                os.fsync(descriptor)
+            except BaseException:
+                with suppress(OSError):
+                    os.ftruncate(descriptor, start_offset)
+                    os.fsync(descriptor)
+                raise
         finally:
             os.close(descriptor)
             os.close(parent_descriptor)
@@ -1024,6 +1084,7 @@ __all__ = [
     "ImportedTextValidationLog",
     "StaleImportedTextValidationError",
     "StaleTypographyBindingError",
+    "TypographyAppendEntry",
     "TypographyBinding",
     "TypographyCorrectionLog",
     "TypographyJournalEnvelope",
