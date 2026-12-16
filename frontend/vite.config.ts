@@ -9,7 +9,7 @@ import react from "@vitejs/plugin-react";
 // `pdomain-ocr-labeler-ui --frontend-dev http://localhost:5173`.
 //
 // Backend port is read from `.pdlabeler-port` (written by the server on every
-// start, issue #323). Falls back to 8080 if the file is absent so a first
+// start, issue #323). Falls back to 12080 if the file is absent so a first
 // `npm run dev` before the server has started still works.
 //
 // See `docs/architecture/02-backend.md §3` for Settings.port precedence and
@@ -22,9 +22,9 @@ import react from "@vitejs/plugin-react";
 
 function readBackendPort(): number {
   try {
-    return parseInt(fs.readFileSync(".pdlabeler-port", "utf8").trim(), 10) || 8080;
+    return parseInt(fs.readFileSync(".pdlabeler-port", "utf8").trim(), 10) || 12080;
   } catch {
-    return 8080;
+    return 12080;
   }
 }
 

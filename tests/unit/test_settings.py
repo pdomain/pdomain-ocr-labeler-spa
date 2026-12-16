@@ -31,7 +31,7 @@ from pdomain_ocr_labeler_spa.settings import (
     [
         # Server (docs/architecture/02-backend.md §3 lines 117-119)
         ("host", "127.0.0.1"),
-        ("port", 8080),
+        ("port", 12080),
         ("frontend_dev_url", None),
         # Logging (lines 119-120)
         ("log_format", "plain"),
@@ -93,7 +93,7 @@ def test_default_settings_have_expected_server_defaults(monkeypatch: pytest.Monk
 
     s = Settings()
     assert s.host == "127.0.0.1"
-    assert s.port == 8080
+    assert s.port == 12080
     assert s.frontend_dev_url is None
     assert s.log_format == "plain"
     assert s.request_id_header == "X-Request-ID"

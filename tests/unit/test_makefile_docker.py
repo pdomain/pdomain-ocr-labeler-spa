@@ -9,7 +9,8 @@ is annoying enough to warrant a hard pin.
 
 Strategy: dry-run-render each docker target so we exercise the parser
 and variable expansion (mirroring `test_makefile.py`), then introspect
-`Settings().port` and grep the Dockerfile's `EXPOSE` line and the
+the container's runtime `Settings().port` (applying `Dockerfile`'s
+`ENV PDLABELER_PORT` when set), the Dockerfile's `EXPOSE` line, and the
 justfile's `docker-run` recipe — all three must agree.
 """
 
@@ -110,31 +111,51 @@ def _dockerfile_expose_port() -> int:
     return int(matches[0])
 
 
-def test_settings_port_matches_dockerfile_expose() -> None:
-    """`Settings().port` is what `pdomain-ocr-labeler-ui` binds to inside
-    the container; the Dockerfile EXPOSE line documents that port for
-    `docker run -P` and image-introspection tools. The two must agree
-    or `docker run -P` maps the wrong port and the labeler is
-    unreachable from the host.
-    """
+def _dockerfile_env_port() -> int | None:
+    """Return the port pinned via `ENV PDLABELER_PORT=<n>` in the Dockerfile, if any."""
+    text = DOCKERFILE.read_text()
+    matches = re.findall(r"^ENV\s+PDLABELER_PORT=(\d+)\b", text, re.MULTILINE)
+    assert len(matches) <= 1, (
+        f"Dockerfile must declare at most one ENV PDLABELER_PORT line; found {matches!r}"
+    )
+    return int(matches[0]) if matches else None
+
+
+def _container_runtime_port(monkeypatch: pytest.MonkeyPatch) -> int:
+    """Return the port `Settings()` resolves to inside the container."""
     from pdomain_ocr_labeler_spa.settings import Settings
 
-    assert Settings().port == _dockerfile_expose_port(), (
-        "Settings().port and Dockerfile EXPOSE must match. "
-        f"Settings().port={Settings().port!r}, EXPOSE={_dockerfile_expose_port()!r}"
+    env_port = _dockerfile_env_port()
+    if env_port is not None:
+        monkeypatch.setenv("PDLABELER_PORT", str(env_port))
+    else:
+        monkeypatch.delenv("PDLABELER_PORT", raising=False)
+    return Settings().port
+
+
+def test_settings_port_matches_dockerfile_expose(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The container's `Settings().port` (respecting `ENV PDLABELER_PORT`) is
+    what `pdomain-ocr-labeler-ui` binds to inside the container; the Dockerfile
+    EXPOSE line documents that port for `docker run -P` and image-introspection
+    tools. The two must agree or `docker run -P` maps the wrong port and the
+    labeler is unreachable from the host.
+    """
+    runtime_port = _container_runtime_port(monkeypatch)
+    expose_port = _dockerfile_expose_port()
+    assert runtime_port == expose_port, (
+        "Container Settings().port and Dockerfile EXPOSE must match. "
+        f"container Settings().port={runtime_port!r}, EXPOSE={expose_port!r}"
     )
 
 
 @pytest.mark.skipif(not _have_just(), reason="`just` not on PATH")
-def test_docker_run_maps_settings_port_into_container() -> None:
+def test_docker_run_maps_settings_port_into_container(monkeypatch: pytest.MonkeyPatch) -> None:
     """`just docker-run`'s `-p HOST:CONTAINER` flag must end with the
-    same container port the Dockerfile EXPOSEs (which equals
-    `Settings().port`). If the justfile's container-side port drifts
-    from EXPOSE, the host port maps to nothing.
+    same container port the Dockerfile EXPOSEs (which equals the
+    container's `Settings().port`). If the justfile's container-side
+    port drifts from EXPOSE, the host port maps to nothing.
     """
-    from pdomain_ocr_labeler_spa.settings import Settings
-
-    expected = Settings().port
+    expected = _container_runtime_port(monkeypatch)
     result = _make_dry_run("docker-run")
     assert result.returncode == 0
 
@@ -146,7 +167,7 @@ def test_docker_run_maps_settings_port_into_container() -> None:
     for container_port in matches:
         assert int(container_port) == expected, (
             f"`just docker-run` -p flag's container-side port {container_port} "
-            f"does not match Settings().port={expected}"
+            f"does not match container Settings().port={expected}"
         )
 
 

@@ -42,9 +42,9 @@ pdomain-ocr-labeler-ui
 
 The server starts, prints its listen address, and opens a browser tab.
 
-**Default:** `http://127.0.0.1:8080`
+**Default:** `http://127.0.0.1:12080`
 
-When no port is explicitly set, a busy 8080 triggers the next-free-port scan and a notice.
+When no port is explicitly set, a busy 12080 triggers the next-free-port scan and a notice.
 A busy port explicitly supplied by CLI or PDLABELER_PORT is an error. Valid explicit ports are 1–65535.
 (`src/pdomain_ocr_labeler_spa/__main__.py:314-326`, source-checked 2026-06-01)
 
@@ -65,7 +65,7 @@ documented path. Loads outside the effective source root are rejected.
 
 | Flag | Effect |
 |------|--------|
-| `--port PORT` | Bind to a specific port instead of auto-selecting from 8080 |
+| `--port PORT` | Bind to a specific port instead of auto-selecting from 12080 |
 | `--host HOST` | Bind to a specific interface (default `127.0.0.1`) |
 | `--no-browser` | Suppress automatic browser tab |
 | `--data-root PATH` | Override the default data root |
@@ -81,7 +81,7 @@ Only Settings fields have environment counterparts. For example, `--projects-roo
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `PDLABELER_HOST` | `127.0.0.1` | Bind host |
-| `PDLABELER_PORT` | next free from 8080 | Bind port |
+| `PDLABELER_PORT` | next free from 12080 | Bind port |
 | `PDLABELER_DATA_ROOT` | `${XDG_DATA_HOME:-~/.local/share}/pdomain-ocr-labeler-spa` (macOS: `~/Library/Application Support/pdomain-ocr-labeler-spa`; Windows: `%LOCALAPPDATA%/pdomain-ocr-labeler-spa`) | Data root for projects |
 | `PDLABELER_SOURCE_PROJECTS_ROOT` | `<data_root>/labeler-books` | Books folder. When set, this overrides `config.yaml`. When unset, an absolute `source_projects_root` in `config.yaml` is used; otherwise `<data_root>/labeler-books`, created at startup if missing. The project menu lists the directories inside that folder. |
 

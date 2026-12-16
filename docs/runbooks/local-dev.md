@@ -53,14 +53,14 @@ just frontend-install   # pnpm install inside frontend/
 
 ```sh
 just run
-# builds frontend if needed, starts backend, opens browser at :8080
+# builds frontend if needed, starts backend, opens browser at :12080
 ```
 
 ### Backend only (no frontend bundle needed)
 
 ```sh
-uv run pdomain-ocr-labeler-ui --no-browser --port 8080
-curl http://127.0.0.1:8080/healthz
+uv run pdomain-ocr-labeler-ui --no-browser --port 12080
+curl http://127.0.0.1:12080/healthz
 ```
 
 ### Vite HMR dev loop (frontend development)
@@ -69,7 +69,7 @@ Two terminals:
 
 ```sh
 # Terminal 1 — backend with auto-reload
-just dev               # uvicorn --reload on :8080
+just dev               # uvicorn --reload on :12080
 
 # Terminal 2 — Vite dev server with HMR
 just frontend-dev      # Vite on :5173; proxies /api and /image-cache to backend
@@ -164,7 +164,7 @@ All variables use the `PDLABELER_` prefix (`settings.py`).
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `PDLABELER_HOST` | `127.0.0.1` | Bind host |
-| `PDLABELER_PORT` | next free from 8080 | Bind port |
+| `PDLABELER_PORT` | next free from 12080 | Bind port |
 | `PDLABELER_DATA_ROOT` | `${XDG_DATA_HOME:-~/.local/share}/pdomain-ocr-labeler-spa` | Data root. If `~/pdomain-ocr-labeler-spa` exists and this directory does not, the legacy directory is used instead. |
 | `PDLABELER_SOURCE_PROJECTS_ROOT` | `<data_root>/labeler-books` | Books folder. When set, overrides `config.yaml`. When unset, an absolute `config.yaml` path wins; otherwise the default is created at startup if missing. |
 | `PDLABELER_LOG_LEVEL` | `info` | Log level |

@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="PDLABELER_")
 
     host: str = "127.0.0.1"
-    port: int = 8080
+    port: int = 12080
     log_format: Literal["plain", "json"] = "plain"
     request_id_header: str = "X-Request-ID"
 

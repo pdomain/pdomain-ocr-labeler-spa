@@ -1,6 +1,6 @@
 """``build_app(settings)`` — FastAPI app factory.
 
-CORS middleware mirrors ``pdomain-prep-for-pgdp`` so Vite-dev (5173 → 8080)
+CORS middleware mirrors ``pdomain-prep-for-pgdp`` so Vite-dev (5173 → 12080)
 works out of the box.
 
 Per ``docs/architecture/02-backend.md §2`` the full factory order is

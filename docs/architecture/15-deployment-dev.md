@@ -59,15 +59,15 @@ pins and explicit package-index sources live in the manifest/lock, not copied ex
 
 ## 3. Boot
 
-`pdomain-ocr-labeler-ui` (no args) runs the server on `127.0.0.1:8080`,
-auto-opens the user's browser to `http://localhost:8080`.
+`pdomain-ocr-labeler-ui` (no args) runs the server on `127.0.0.1:12080`,
+auto-opens the user's browser to `http://localhost:12080`.
 
 ```
 pdomain-ocr-labeler-ui [project_dir]
   --data-root PATH            Override Settings.data_root (env: PDLABELER_DATA_ROOT)
   --projects-root PATH        Override config.yaml source_projects_root
   --host TEXT                 Default 127.0.0.1
-  --port INT                  Default 8080
+  --port INT                  Default 12080
   --reload                    Enable uvicorn --reload + skip browser
   --no-browser                Don't auto-open browser
   --frontend-dev URL          Vite dev URL (skip static SPA mount)
@@ -81,13 +81,12 @@ Same flag set as legacy + the `--frontend-dev` flag from pgdp-prep.
 ### 3.1 Auto-port selection
 
 When no explicit port is provided (neither `--port` nor `PDLABELER_PORT`),
-the server scans `8080–8099` and binds the first available port. If all
-20 sequential ports are busy, the OS assigns an ephemeral port (bind to
-port 0). A notice is printed to stderr whenever the actual port differs
+the server scans `12080–12179` and binds the first available port. If all
+100 ports are busy, startup exits with an error. A notice appears on stderr whenever the actual port differs
 from the default:
 
 ```
-Port 8080 in use — starting on port 8081
+Port 12080 in use — starting on port 12081
 ```
 
 When an explicit port is provided and it is already in use, the server
@@ -101,7 +100,7 @@ On every successful start, the actual bound port is written as a plain
 integer string to `.pdlabeler-port` in the current working directory.
 `vite.config.ts` reads this file at config evaluation time so that
 `npm run dev` automatically proxies to the correct backend port, even
-when the default shifted. The file falls back to `8080` if absent (e.g.
+when the default shifted. The file falls back to `12080` if absent (e.g.
 on a first `npm run dev` before the server has started).
 
 ---
@@ -133,7 +132,7 @@ just dev    # uvicorn --reload --frontend-dev http://localhost:5173
 
 Terminal 2 (frontend):
 ```sh
-just frontend-dev   # vite dev server on :5173 with proxy to :8080
+just frontend-dev   # vite dev server on :5173 with proxy to :12080
 ```
 
 Browser to `http://localhost:5173`. HMR works for the frontend; uvicorn

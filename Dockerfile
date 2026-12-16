@@ -167,6 +167,7 @@ USER app
 # the port at runtime by passing `-e PDLABELER_PORT=…` to `docker run`,
 # which Settings will pick up automatically.
 # Port 8080 is non-privileged; no extra capabilities are needed.
+ENV PDLABELER_PORT=8080
 EXPOSE 8080
 
 ENTRYPOINT ["pdomain-ocr-labeler-ui", "--host", "0.0.0.0", "--no-browser"]

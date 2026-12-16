@@ -213,9 +213,9 @@ _ALLOWED_SKIP_PREFIXES = (
     "tiny-fixture project not available",
     "Failed to load tiny-fixture",
     # test_ocr_reload_words.py intentionally targets a manually-run dev
-    # server on :8080, never the isolated server `just e2e` starts.
+    # server on :12080, never the isolated server `just e2e` starts.
     "Dev server not reachable",
-    "Server at http://localhost:8080",
+    "Server at http://localhost:12080",
     "Could not enumerate projects",
     # UI-layout-state dependent (drawer/rail collapsed, single-project
     # auto-redirect) rather than fixture-content dependent.
