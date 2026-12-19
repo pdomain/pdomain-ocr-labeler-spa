@@ -79,6 +79,10 @@ class _ExplodingStore:
     def blobs(self) -> Any:
         return self._real.blobs
 
+    @property
+    def project_dir(self) -> Path:
+        return self._real.project_dir
+
     def close(self) -> None:
         self._real.close()
 
