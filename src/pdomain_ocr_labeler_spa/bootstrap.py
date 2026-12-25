@@ -46,6 +46,7 @@ from pdomain_ops.suite.shared_paths import publish_shared_path
 from pdomain_ops.suite.types import InstalledApp
 
 from .adapters.source_data import SourceDataBridge
+from .adapters.vision_llm.registry import build_vision_runners
 from .api.automation import router as automation_router
 from .api.automation_publication import install_change_publication
 from .api.automation_runtime import ready_view_resolver, runtime_capabilities
@@ -583,6 +584,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     runner.context["region_detector"] = CompositeDetector(
         (FurnitureDetector(), PoetryDetector(), TextLayoutDetector())
     )
+    runner.context["autolabel_runner_factory"] = lambda specs: build_vision_runners(specs, settings=settings)
 
     # Spec §2 step 10: install error handlers AFTER middleware (CORS +
     # RequestId) so a 500 still passes back through both on the way

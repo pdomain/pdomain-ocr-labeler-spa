@@ -339,6 +339,7 @@ class JobType(StrEnum):
     # store; a hit stays fully synchronous and submits no job.
     LOAD_PAGE = "load_page"
     OCR_ALL = "ocr_all"
+    AUTOLABEL = "autolabel"
 
 
 class JobProgress(BaseModel):

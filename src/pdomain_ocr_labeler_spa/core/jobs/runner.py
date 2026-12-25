@@ -142,6 +142,10 @@ def _build_public_result(job: Job) -> PublicJobResult:
         result["run_id"] = job.payload["run_id"]
     if "proposal_count" in job.payload:
         result["proposal_count"] = job.payload["proposal_count"]
+    if "run_id" in job.result:
+        result["run_id"] = job.result["run_id"]
+    if "proposal_count" in job.result:
+        result["proposal_count"] = job.result["proposal_count"]
     if "words_exported_detection" in job.result:
         result["words_exported_detection"] = job.result["words_exported_detection"]
     if "words_exported_recognition" in job.result:
@@ -703,6 +707,13 @@ async def _handle_ocr_all(runner: JobRunner, job: Job) -> None:
     await handle_ocr_all(runner, job)
 
 
+async def _handle_autolabel(runner: JobRunner, job: Job) -> None:
+    """Multi-model consensus auto-labeling handler."""
+    from .handlers.autolabel import handle_autolabel  # lazy import
+
+    await handle_autolabel(runner, job)
+
+
 _HANDLERS: dict[str, Handler] = {
     "reload_ocr": _handle_reload_ocr,
     "save_project": _handle_save_project,
@@ -716,6 +727,7 @@ _HANDLERS: dict[str, Handler] = {
     "prepare_pgdp": _handle_prepare_pgdp,
     "source_alignment": _handle_source_alignment,
     "ocr_all": _handle_ocr_all,
+    "autolabel": _handle_autolabel,
 }
 
 

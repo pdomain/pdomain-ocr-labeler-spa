@@ -44,8 +44,22 @@ from pdomain_ocr_labeler_spa.core.autolabel.models import (
     PageConsensusResult,
     ProposalStatus,
 )
+from pdomain_ocr_labeler_spa.core.autolabel.proposal_store import (
+    AutolabelProposalRecord,
+    AutolabelProposalStore,
+    AutolabelRunRecord,
+    AutolabelStatusEvent,
+    EvalSplitProtectedError,
+    apply_consensus_to_page_store,
+    assert_page_not_sealed_eval,
+    build_llm_silver_review_write,
+)
 
 __all__ = [
+    "AutolabelProposalRecord",
+    "AutolabelProposalStore",
+    "AutolabelRunRecord",
+    "AutolabelStatusEvent",
     "BookContextAnalysis",
     "BookContextConfig",
     "ChapterHeadingEntry",
@@ -56,6 +70,7 @@ __all__ = [
     "DisagreementItem",
     "DisagreementReason",
     "DisagreementTargetKind",
+    "EvalSplitProtectedError",
     "ModelCandidateOutput",
     "NumeralStyle",
     "PageConsensusResult",
@@ -66,7 +81,10 @@ __all__ = [
     "ProposalStatus",
     "RunningBandPattern",
     "TextSpanSignal",
+    "apply_consensus_to_page_store",
+    "assert_page_not_sealed_eval",
     "build_disagreement_item",
+    "build_llm_silver_review_write",
     "classify_page_kind_disagreement",
     "classify_region_disagreement",
     "classify_word_disagreement",

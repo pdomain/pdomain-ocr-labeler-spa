@@ -4678,7 +4678,7 @@ export interface components {
          *     handler has no matching member (or vice versa).
          * @enum {string}
          */
-        JobType: "reload_ocr" | "prepare_pgdp" | "source_alignment" | "save_project" | "export" | "rotate_page" | "auto_rotate_all" | "refine_bboxes" | "propose_page_kinds" | "propose_regions" | "load_page" | "ocr_all";
+        JobType: "reload_ocr" | "prepare_pgdp" | "source_alignment" | "save_project" | "export" | "rotate_page" | "auto_rotate_all" | "refine_bboxes" | "propose_page_kinds" | "propose_regions" | "load_page" | "ocr_all" | "autolabel";
         JsonValue: unknown;
         /**
          * JumpRequest
