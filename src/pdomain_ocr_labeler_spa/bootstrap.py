@@ -47,6 +47,7 @@ from pdomain_ops.suite.types import InstalledApp
 
 from .adapters.source_data import SourceDataBridge
 from .adapters.vision_llm.registry import build_vision_runners
+from .api.autolabel import install_autolabel_router
 from .api.automation import router as automation_router
 from .api.automation_publication import install_change_publication
 from .api.automation_runtime import ready_view_resolver, runtime_capabilities
@@ -625,6 +626,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     install_typography_router(app)
     install_lines_paragraphs_router(app)
     install_review_queue_router(app)
+    install_autolabel_router(app)
 
     # Legacy SPA path redirects — spec §4 / issue #185 bullet 3.
     # /project/{id} → /projects/{id} (and /project/{id}/page/{n}

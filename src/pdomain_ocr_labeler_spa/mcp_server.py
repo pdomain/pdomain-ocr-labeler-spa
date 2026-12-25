@@ -31,7 +31,7 @@ _CROP_OPTIONS = (
     "width",
     "image_format",
 )
-_BODY_OPTIONAL = frozenset({"ocr-all", "save-all", "propose-page-kinds", "propose"})
+_BODY_OPTIONAL = frozenset({"ocr-all", "save-all", "propose-page-kinds", "propose", "autolabel-apply"})
 _BODY_ROUTES = {
     "export": ("post", "/api/projects/{project_id}/export"),
     "propose": ("post", "/api/projects/{project_id}/regions/propose"),
@@ -206,6 +206,10 @@ def _tool_specs() -> dict[str, ToolSpec]:
             optional = _CROP_OPTIONS
         elif command == "image":
             optional = ("width",)
+        elif command == "autolabel-proposals":
+            optional = ("page_idx", "run_id", "status")
+        elif command == "autolabel-disagreements":
+            optional = ("page_idx", "run_id")
         elif route.method == "POST":
             if command in _BODY_OPTIONAL:
                 optional = ("body",) if command != "save-all" else ()

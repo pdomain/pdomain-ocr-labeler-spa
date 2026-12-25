@@ -48,8 +48,9 @@ from typing import TYPE_CHECKING, Literal
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 from pdomain_book_contracts.annotation import PageKind
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from ..core.autolabel.proposal_store import AutolabelProposalStore
 from ..core.project_state import ProjectState
 from ..core.regions.decision_log import RegionDecisionLog
 from ..core.regions.proposal_log import RegionProposalLog
@@ -57,6 +58,7 @@ from ..core.regions.resolver import is_undecided
 from ..core.review_counts import WordReviewCountsJournal
 from ..core.typography_review import ImportedTextValidationLog, stable_page_id
 from ..core.typography_review_counts import TypographyReviewCountsJournal
+from .autolabel import DisagreementItemModel, disagreement_to_model
 from .dependencies import get_project_state
 from .middleware.error_handler import ApiError
 from .page_kinds import PageKindsListItem, page_kinds_rows
@@ -159,6 +161,7 @@ class ReviewQueueResponse(BaseModel):
     """The book-level answer to "what should I review next", for every kind."""
 
     kinds: list[ReviewQueueKindEntry]
+    autolabel_disagreements: list[DisagreementItemModel] = Field(default_factory=list)
 
 
 def _review_queue_project_not_found(project_id: str) -> JSONResponse:
@@ -535,8 +538,13 @@ def get_review_queue(
     typography_entry = _typography_entry(project, word_source, word_entry=word_entry)
     glyph_entry = _glyph_entry()
 
+    autolabel_disagreements = [
+        disagreement_to_model(item) for item in AutolabelProposalStore(project.project_root).disagreements()
+    ]
+
     response = ReviewQueueResponse(
-        kinds=[page_kind_entry, region_entry, word_entry, typography_entry, glyph_entry]
+        kinds=[page_kind_entry, region_entry, word_entry, typography_entry, glyph_entry],
+        autolabel_disagreements=autolabel_disagreements,
     )
     return JSONResponse(status_code=200, content=response.model_dump(mode="json"))
 

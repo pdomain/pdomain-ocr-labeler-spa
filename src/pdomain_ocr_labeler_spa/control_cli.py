@@ -80,6 +80,20 @@ WORKFLOW_ROUTES = {
     "exports": WorkflowRoute("GET", _PROJECT + "/exports", "Read published exports."),
     "image": WorkflowRoute("GET", _PAGE + "/image", "Inspect the page image."),
     "crop": WorkflowRoute("GET", _PAGE + "/crop", "Inspect a word, line, region or pixel crop."),
+    "autolabel-run": WorkflowRoute(
+        "POST", _PROJECT + "/autolabel/run", "Queue a multi-model consensus auto-labeling job."
+    ),
+    "autolabel-proposals": WorkflowRoute(
+        "GET", _PROJECT + "/autolabel/proposals", "List auto-label proposals."
+    ),
+    "autolabel-disagreements": WorkflowRoute(
+        "GET", _PROJECT + "/autolabel/disagreements", "List unresolved auto-label disagreements."
+    ),
+    "autolabel-apply": WorkflowRoute(
+        "POST",
+        _PROJECT + "/autolabel/proposals/{proposal_id}/apply",
+        "Apply a reviewed auto-label proposal.",
+    ),
 }
 
 _COMMANDS = (
@@ -162,6 +176,9 @@ class Options(BaseModel):
     width: int | None = Field(default=None, ge=1, le=8000)
     image_format: Literal["jpeg", "png"] | None = None
     output: Path | None = None
+    run_id: str | None = None
+    status: str | None = None
+    page_idx: int | None = Field(default=None, ge=0)
 
     def provenance_headers(self) -> dict[str, str]:
         return {
@@ -210,7 +227,21 @@ class ImageResult:
         return result
 
 
+def _normalize_autolabel_argv(argv: Sequence[str]) -> list[str]:
+    args = list(argv)
+    for idx, arg in enumerate(args):
+        if arg.startswith("-"):
+            continue
+        if arg == "autolabel" and idx + 1 < len(args):
+            sub = args[idx + 1]
+            if sub in {"run", "proposals", "disagreements", "apply"}:
+                args[idx : idx + 2] = [f"autolabel-{sub}"]
+        break
+    return args
+
+
 def parse_options(argv: Sequence[str] | None = None) -> Options:
+    normalized_argv = _normalize_autolabel_argv(sys.argv[1:] if argv is None else argv)
     parser = JSONArgumentParser(prog="pdomain-ocr-labeler-control")
     _ = parser.add_argument("--base-url", default=argparse.SUPPRESS)
     _ = parser.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
@@ -238,6 +269,8 @@ def parse_options(argv: Sequence[str] | None = None) -> Options:
             "disposition",
             "actor",
             "bbox",
+            "run-id",
+            "status",
         ):
             _ = sub.add_argument("--" + flag, default=argparse.SUPPRESS)
         for flag in (
@@ -249,6 +282,7 @@ def parse_options(argv: Sequence[str] | None = None) -> Options:
             "word-index",
             "padding",
             "width",
+            "page-idx",
         ):
             _ = sub.add_argument("--" + flag, type=int, default=argparse.SUPPRESS)
         _ = sub.add_argument("--result-id", dest="alignment_id", default=argparse.SUPPRESS)
@@ -262,7 +296,7 @@ def parse_options(argv: Sequence[str] | None = None) -> Options:
         payload = sub.add_mutually_exclusive_group()
         _ = payload.add_argument("--json", dest="json_body")
         _ = payload.add_argument("--json-file", type=Path)
-    options = Options.model_validate(vars(parser.parse_args(argv)))
+    options = Options.model_validate(vars(parser.parse_args(normalized_argv)))
     if options.output is not None and options.command not in _IMAGE_COMMANDS:
         raise ControlError("--output applies to image and crop", error="invalid_arguments")
     return options
@@ -306,6 +340,17 @@ def _image_params(options: Options) -> dict[str, str | int]:
     return params
 
 
+def _autolabel_query_params(options: Options) -> dict[str, str | int] | None:
+    params: dict[str, str | int] = {}
+    if options.page_idx is not None:
+        params["page_idx"] = options.page_idx
+    if options.run_id is not None:
+        params["run_id"] = options.run_id
+    if options.command == "autolabel-proposals" and options.status is not None:
+        params["status"] = options.status
+    return params or None
+
+
 def _workflow_request(
     options: Options, route: WorkflowRoute, body: dict[str, JsonValue] | None
 ) -> RequestSpec:
@@ -327,11 +372,16 @@ def _workflow_request(
         if options.engine is not None:
             settings["engine"] = options.engine
         body = {**settings, **(body or {})}
+    params: dict[str, str | int] | None = None
+    if options.command in _IMAGE_COMMANDS:
+        params = _image_params(options)
+    elif options.command in {"autolabel-proposals", "autolabel-disagreements"}:
+        params = _autolabel_query_params(options)
     return RequestSpec(
         route.method,
         route.path.format(**segments),
         body,
-        _image_params(options) if options.command in _IMAGE_COMMANDS else None,
+        params,
     )
 
 

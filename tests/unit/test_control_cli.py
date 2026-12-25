@@ -144,6 +144,11 @@ def test_default_catalog_omits_empty_query() -> None:
         ("exports p", "GET", "/p/exports"),
         ("image p 1", "GET", "/p/pages/1/image"),
         ("crop p 1", "GET", "/p/pages/1/crop"),
+        ("autolabel-run p", "POST", "/p/autolabel/run"),
+        ("autolabel run p", "POST", "/p/autolabel/run"),
+        ("autolabel proposals p", "GET", "/p/autolabel/proposals"),
+        ("autolabel disagreements p", "GET", "/p/autolabel/disagreements"),
+        ("autolabel apply p prop-1", "POST", "/p/autolabel/proposals/prop-1/apply"),
     ],
 )
 def test_workflow_route_mapping(command: str, method: str, suffix: str) -> None:
