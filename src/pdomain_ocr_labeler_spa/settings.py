@@ -550,3 +550,25 @@ class Settings(BaseSettings):
     Set ``PDLABELER_DEBUG_UNHANDLED_TRACEBACK=true`` on a local dev
     instance to restore the diagnostic detail; never set True in any
     deployment that exposes the API to untrusted clients."""
+
+    # ── Vision-LLM auto-labeler (docs/plans/2026-12-25-autolabel-consensus.md) ───────────
+    autolabel_ollama_base_url: str = "http://127.0.0.1:11434/v1"
+    """Base URL for local Ollama OpenAI-compatible chat/models API."""
+
+    autolabel_vllm_base_url: str = "http://127.0.0.1:8000/v1"
+    """Base URL for local vLLM OpenAI-compatible chat/models API."""
+
+    autolabel_vllm_api_key: str | None = None
+    """Optional bearer token for a local vLLM endpoint."""
+
+    autolabel_timeout_s: float = Field(default=120.0, gt=0, le=3600)
+    """Per-request HTTP timeout in seconds for vision-LLM calls."""
+
+    autolabel_max_concurrency: int = Field(default=2, ge=1, le=32)
+    """Maximum concurrent in-flight vision-LLM requests per runner."""
+
+    autolabel_max_retries: int = Field(default=2, ge=0, le=10)
+    """Maximum retry attempts on transient HTTP/network failures."""
+
+    autolabel_default_models: list[str] = Field(default_factory=list)
+    """Optional default ``<provider>:<model>`` specs for auto-label runs."""
