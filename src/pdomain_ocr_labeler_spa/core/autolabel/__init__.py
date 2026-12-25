@@ -2,6 +2,22 @@
 
 from __future__ import annotations
 
+from pdomain_ocr_labeler_spa.core.autolabel.book_context import (
+    BookContextAnalysis,
+    BookContextConfig,
+    ChapterHeadingEntry,
+    NumeralStyle,
+    PageNumberPattern,
+    PageNumberPosition,
+    PageParity,
+    PageStructuralSignal,
+    RunningBandPattern,
+    TextSpanSignal,
+    extract_page_signal,
+    parse_roman_numeral,
+    synthesize_book_context,
+    synthesize_book_context_from_responses,
+)
 from pdomain_ocr_labeler_spa.core.autolabel.consensus import (
     compute_iou,
     compute_page_consensus,
@@ -30,6 +46,9 @@ from pdomain_ocr_labeler_spa.core.autolabel.models import (
 )
 
 __all__ = [
+    "BookContextAnalysis",
+    "BookContextConfig",
+    "ChapterHeadingEntry",
     "ConsensusConfig",
     "ConsensusPageKind",
     "ConsensusRegion",
@@ -38,16 +57,27 @@ __all__ = [
     "DisagreementReason",
     "DisagreementTargetKind",
     "ModelCandidateOutput",
+    "NumeralStyle",
     "PageConsensusResult",
+    "PageNumberPattern",
+    "PageNumberPosition",
+    "PageParity",
+    "PageStructuralSignal",
     "ProposalStatus",
+    "RunningBandPattern",
+    "TextSpanSignal",
     "build_disagreement_item",
     "classify_page_kind_disagreement",
     "classify_region_disagreement",
     "classify_word_disagreement",
     "compute_iou",
     "compute_page_consensus",
+    "extract_page_signal",
     "make_disagreement_id",
     "merge_bboxes",
     "normalized_edit_similarity",
+    "parse_roman_numeral",
     "summarize_disagreements",
+    "synthesize_book_context",
+    "synthesize_book_context_from_responses",
 ]
