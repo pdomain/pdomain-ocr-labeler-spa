@@ -322,69 +322,107 @@ def _horizontal_zone(bbox: NormalizedBBox) -> Literal["left", "center", "right"]
     return "center"
 
 
-def _synthesize_running_band(
+def _is_band_span(span: TextSpanSignal, *, is_header: bool, config: BookContextConfig) -> bool:
+    target_role = RegionRole.PAGE_HEADER if is_header else RegionRole.PAGE_FOOTER
+    if span.role is RegionRole.PAGE_NUMBER:
+        return False
+    return (
+        span.role is target_role
+        or (is_header and span.bbox.y1 <= config.top_band_max_y)
+        or (not is_header and span.bbox.y0 >= config.bottom_band_min_y)
+    )
+
+
+def _clean_band_text(text: str) -> str:
+    raw_text = _normalize_text(text)
+    if not raw_text or _classify_page_number_token(raw_text) is not None:
+        return ""
+    cleaned = _strip_edge_page_number(raw_text)
+    if not cleaned or _classify_page_number_token(cleaned) is not None:
+        return ""
+    return cleaned
+
+
+def _collect_band_entries(
     pages: Sequence[PageStructuralSignal],
     *,
     is_header: bool,
     config: BookContextConfig,
-) -> tuple[RunningBandPattern, ...]:
-    target_role = RegionRole.PAGE_HEADER if is_header else RegionRole.PAGE_FOOTER
-    # Map normalized_key -> parity -> list of (page_idx, display_text, y0, y1)
+) -> dict[str, dict[Literal["even", "odd"], list[tuple[int, str, float, float]]]]:
     by_text_parity: dict[str, dict[Literal["even", "odd"], list[tuple[int, str, float, float]]]] = (
         defaultdict(lambda: defaultdict(list))
     )
-
     for page in pages:
         parity: Literal["even", "odd"] = "even" if page.page_idx % 2 == 0 else "odd"
         seen_on_page: set[str] = set()
         for span in page.spans:
-            in_band = (
-                span.role is target_role
-                or (is_header and span.bbox.y1 <= config.top_band_max_y)
-                or (not is_header and span.bbox.y0 >= config.bottom_band_min_y)
-            )
-            if not in_band or span.role is RegionRole.PAGE_NUMBER:
+            if not _is_band_span(span, is_header=is_header, config=config):
                 continue
-            raw_text = _normalize_text(span.text)
-            if not raw_text or _classify_page_number_token(raw_text) is not None:
-                continue
-            cleaned = _strip_edge_page_number(raw_text)
-            if not cleaned or _classify_page_number_token(cleaned) is not None:
+            cleaned = _clean_band_text(span.text)
+            if not cleaned:
                 continue
             key = cleaned.casefold()
             if key in seen_on_page:
                 continue
             seen_on_page.add(key)
             by_text_parity[key][parity].append((page.page_idx, cleaned, span.bbox.y0, span.bbox.y1))
+    return by_text_parity
 
+
+def _meets_recurrence(count: int, total: int, config: BookContextConfig) -> bool:
+    return count >= config.min_recurring_pages and (
+        total == 0 or (count / total) >= config.min_recurring_ratio
+    )
+
+
+def _select_band_pattern(
+    parity_map: dict[Literal["even", "odd"], list[tuple[int, str, float, float]]],
+    *,
+    even_total: int,
+    odd_total: int,
+    total_pages: int,
+    config: BookContextConfig,
+) -> RunningBandPattern | None:
+    even_entries = parity_map.get("even", [])
+    odd_entries = parity_map.get("odd", [])
+    even_ok = _meets_recurrence(len(even_entries), even_total, config)
+    odd_ok = _meets_recurrence(len(odd_entries), odd_total, config)
+
+    if even_ok and odd_ok:
+        combined = sorted(even_entries + odd_entries, key=lambda item: item[0])
+        return _build_running_pattern(combined, "all")
+    if even_ok:
+        return _build_running_pattern(sorted(even_entries, key=lambda item: item[0]), "even")
+    if odd_ok:
+        return _build_running_pattern(sorted(odd_entries, key=lambda item: item[0]), "odd")
+
+    combined = sorted(even_entries + odd_entries, key=lambda item: item[0])
+    if _meets_recurrence(len(combined), total_pages, config):
+        return _build_running_pattern(combined, "all")
+    return None
+
+
+def _synthesize_running_band(
+    pages: Sequence[PageStructuralSignal],
+    *,
+    is_header: bool,
+    config: BookContextConfig,
+) -> tuple[RunningBandPattern, ...]:
+    by_text_parity = _collect_band_entries(pages, is_header=is_header, config=config)
     even_total = sum(1 for p in pages if p.page_idx % 2 == 0)
     odd_total = sum(1 for p in pages if p.page_idx % 2 == 1)
     results: list[RunningBandPattern] = []
 
     for parity_map in by_text_parity.values():
-        even_entries = parity_map.get("even", [])
-        odd_entries = parity_map.get("odd", [])
-
-        even_ok = len(even_entries) >= config.min_recurring_pages and (
-            even_total == 0 or (len(even_entries) / even_total) >= config.min_recurring_ratio
+        pattern = _select_band_pattern(
+            parity_map,
+            even_total=even_total,
+            odd_total=odd_total,
+            total_pages=len(pages),
+            config=config,
         )
-        odd_ok = len(odd_entries) >= config.min_recurring_pages and (
-            odd_total == 0 or (len(odd_entries) / odd_total) >= config.min_recurring_ratio
-        )
-
-        if even_ok and odd_ok:
-            combined = sorted(even_entries + odd_entries, key=lambda item: item[0])
-            results.append(_build_running_pattern(combined, "all"))
-        elif even_ok:
-            results.append(_build_running_pattern(sorted(even_entries, key=lambda item: item[0]), "even"))
-        elif odd_ok:
-            results.append(_build_running_pattern(sorted(odd_entries, key=lambda item: item[0]), "odd"))
-        else:
-            combined = sorted(even_entries + odd_entries, key=lambda item: item[0])
-            if len(combined) >= config.min_recurring_pages and (
-                len(pages) == 0 or (len(combined) / len(pages)) >= config.min_recurring_ratio
-            ):
-                results.append(_build_running_pattern(combined, "all"))
+        if pattern is not None:
+            results.append(pattern)
 
     results.sort(key=lambda item: (-item.page_count, item.parity, item.text.casefold()))
     return tuple(results[: config.max_summary_items])
@@ -395,7 +433,7 @@ def _build_running_pattern(
     parity: PageParity,
 ) -> RunningBandPattern:
     display_counts = Counter(item[1] for item in entries)
-    canonical_text = sorted(display_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+    canonical_text = min(display_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
     mean_y0 = round(sum(item[2] for item in entries) / len(entries), 4)
     mean_y1 = round(sum(item[3] for item in entries) / len(entries), 4)
     sample_pages = tuple(item[0] for item in entries[:5])
@@ -409,39 +447,40 @@ def _build_running_pattern(
     )
 
 
+def _find_page_number_observation(
+    page: PageStructuralSignal,
+    config: BookContextConfig,
+) -> _PageNumObservation | None:
+    best_obs: _PageNumObservation | None = None
+    for span in page.spans:
+        in_top = span.bbox.y1 <= config.top_band_max_y
+        in_bottom = span.bbox.y0 >= config.bottom_band_min_y
+        if not (in_top or in_bottom or span.role is RegionRole.PAGE_NUMBER):
+            continue
+        parsed = _classify_page_number_token(span.text)
+        if parsed is None:
+            continue
+        val, style = parsed
+        vertical: Literal["top", "bottom"] = "top" if (in_top or span.bbox.y1 < 0.5) else "bottom"
+        candidate = _PageNumObservation(
+            page_idx=page.page_idx,
+            value=val,
+            style=style,
+            vertical=vertical,
+            horizontal=_horizontal_zone(span.bbox),
+        )
+        if span.role is RegionRole.PAGE_NUMBER:
+            return candidate
+        if best_obs is None:
+            best_obs = candidate
+    return best_obs
+
+
 def _synthesize_page_numbers(
     pages: Sequence[PageStructuralSignal],
     config: BookContextConfig,
 ) -> PageNumberPattern:
-    observations: list[_PageNumObservation] = []
-
-    for page in pages:
-        best_obs: _PageNumObservation | None = None
-        for span in page.spans:
-            in_top = span.bbox.y1 <= config.top_band_max_y
-            in_bottom = span.bbox.y0 >= config.bottom_band_min_y
-            if not (in_top or in_bottom or span.role is RegionRole.PAGE_NUMBER):
-                continue
-            parsed = _classify_page_number_token(span.text)
-            if parsed is None:
-                continue
-            val, style = parsed
-            vertical: Literal["top", "bottom"] = "top" if (in_top or span.bbox.y1 < 0.5) else "bottom"
-            horizontal = _horizontal_zone(span.bbox)
-            candidate = _PageNumObservation(
-                page_idx=page.page_idx,
-                value=val,
-                style=style,
-                vertical=vertical,
-                horizontal=horizontal,
-            )
-            if best_obs is None or span.role is RegionRole.PAGE_NUMBER:
-                best_obs = candidate
-                if span.role is RegionRole.PAGE_NUMBER:
-                    break
-        if best_obs is not None:
-            observations.append(best_obs)
-
+    observations = [obs for page in pages if (obs := _find_page_number_observation(page, config)) is not None]
     if not observations:
         return PageNumberPattern(
             position="none",
@@ -453,61 +492,52 @@ def _synthesize_page_numbers(
         )
 
     arabic_count = sum(1 for o in observations if o.style == "arabic")
-    roman_lower_count = sum(1 for o in observations if o.style == "roman_lower")
-    roman_upper_count = sum(1 for o in observations if o.style == "roman_upper")
-    roman_count = roman_lower_count + roman_upper_count
-
+    roman_count = len(observations) - arabic_count
     styles_present = {o.style for o in observations}
-    if len(styles_present) == 1:
-        numeral_style: NumeralStyle = observations[0].style
-    else:
-        numeral_style = "mixed"
-
-    position = _infer_page_number_position(observations)
-    monotonic_runs = _find_monotonic_runs(observations)
+    numeral_style: NumeralStyle = observations[0].style if len(styles_present) == 1 else "mixed"
 
     return PageNumberPattern(
-        position=position,
+        position=_infer_page_number_position(observations),
         numeral_style=numeral_style,
-        monotonic_runs=monotonic_runs,
+        monotonic_runs=_find_monotonic_runs(observations),
         observed_count=len(observations),
         arabic_count=arabic_count,
         roman_count=roman_count,
     )
 
 
+_POSITION_TABLE: dict[tuple[str, str], PageNumberPosition] = {
+    ("top", "left"): "top-left",
+    ("top", "center"): "top-center",
+    ("top", "right"): "top-right",
+    ("bottom", "left"): "bottom-left",
+    ("bottom", "center"): "bottom-center",
+    ("bottom", "right"): "bottom-right",
+}
+
+
+def _is_outer_parity_alternation(same_v: Sequence[_PageNumObservation]) -> bool:
+    even_h = Counter(o.horizontal for o in same_v if o.page_idx % 2 == 0)
+    odd_h = Counter(o.horizontal for o in same_v if o.page_idx % 2 == 1)
+    if not even_h or not odd_h:
+        return False
+    return {even_h.most_common(1)[0][0], odd_h.most_common(1)[0][0]} == {"left", "right"}
+
+
 def _infer_page_number_position(observations: Sequence[_PageNumObservation]) -> PageNumberPosition:
-    vertical_counts = Counter(o.vertical for o in observations)
-    dominant_v, dominant_v_count = vertical_counts.most_common(1)[0]
+    dominant_v, dominant_v_count = Counter(o.vertical for o in observations).most_common(1)[0]
     if dominant_v_count / len(observations) < 0.7:
         return "mixed"
 
     same_v = [o for o in observations if o.vertical == dominant_v]
-    even_h = Counter(o.horizontal for o in same_v if o.page_idx % 2 == 0)
-    odd_h = Counter(o.horizontal for o in same_v if o.page_idx % 2 == 1)
+    if _is_outer_parity_alternation(same_v):
+        return "top-outer" if dominant_v == "top" else "bottom-outer"
 
-    if even_h and odd_h:
-        top_even = even_h.most_common(1)[0][0]
-        top_odd = odd_h.most_common(1)[0][0]
-        if {top_even, top_odd} == {"left", "right"}:
-            return "top-outer" if dominant_v == "top" else "bottom-outer"
-
-    h_counts = Counter(o.horizontal for o in same_v)
-    dominant_h, dominant_h_count = h_counts.most_common(1)[0]
+    dominant_h, dominant_h_count = Counter(o.horizontal for o in same_v).most_common(1)[0]
     if dominant_h_count / len(same_v) < 0.7:
         return "mixed"
 
-    if dominant_v == "top":
-        if dominant_h == "left":
-            return "top-left"
-        if dominant_h == "center":
-            return "top-center"
-        return "top-right"
-    if dominant_h == "left":
-        return "bottom-left"
-    if dominant_h == "center":
-        return "bottom-center"
-    return "bottom-right"
+    return _POSITION_TABLE[(dominant_v, dominant_h)]
 
 
 def _find_monotonic_runs(observations: Sequence[_PageNumObservation]) -> tuple[tuple[int, int], ...]:
@@ -533,6 +563,50 @@ def _find_monotonic_runs(observations: Sequence[_PageNumObservation]) -> tuple[t
     return tuple(runs)
 
 
+def _is_heading_span(
+    span: TextSpanSignal,
+    text: str,
+    *,
+    median_height: float,
+    config: BookContextConfig,
+) -> bool:
+    if span.role in _HEADING_ROLES:
+        return True
+    if len(text) > 80:
+        return False
+    if _CHAPTER_HEADING_RE.match(text):
+        return True
+    height = span.bbox.y1 - span.bbox.y0
+    return (
+        median_height > 0.0
+        and height >= median_height * config.heading_min_height_ratio
+        and _horizontal_zone(span.bbox) == "center"
+        and span.bbox.y0 <= 0.45
+    )
+
+
+def _find_page_heading(
+    page: PageStructuralSignal,
+    *,
+    median_height: float,
+    config: BookContextConfig,
+) -> ChapterHeadingEntry | None:
+    for span in page.spans:
+        if span.bbox.y1 <= config.top_band_max_y or span.bbox.y0 >= config.bottom_band_min_y:
+            continue
+        text = _normalize_text(span.text)
+        if not text or _classify_page_number_token(text) is not None:
+            continue
+        if _is_heading_span(span, text, median_height=median_height, config=config):
+            return ChapterHeadingEntry(
+                page_idx=page.page_idx,
+                text=text,
+                y0=round(span.bbox.y0, 4),
+                y1=round(span.bbox.y1, 4),
+            )
+    return None
+
+
 def _synthesize_chapter_headings(
     pages: Sequence[PageStructuralSignal],
     config: BookContextConfig,
@@ -547,37 +621,66 @@ def _synthesize_chapter_headings(
         and (span.bbox.y1 - span.bbox.y0) > 0.0
     ]
     median_height = median(body_heights) if body_heights else 0.0
-
-    headings: list[ChapterHeadingEntry] = []
-    for page in pages:
-        for span in page.spans:
-            if span.bbox.y1 <= config.top_band_max_y or span.bbox.y0 >= config.bottom_band_min_y:
-                continue
-            text = _normalize_text(span.text)
-            if not text or _classify_page_number_token(text) is not None:
-                continue
-            height = span.bbox.y1 - span.bbox.y0
-            is_explicit_role = span.role in _HEADING_ROLES
-            is_chapter_pattern = bool(_CHAPTER_HEADING_RE.match(text)) and len(text) <= 80
-            is_tall_centered = (
-                median_height > 0.0
-                and height >= median_height * config.heading_min_height_ratio
-                and _horizontal_zone(span.bbox) == "center"
-                and span.bbox.y0 <= 0.45
-                and len(text) <= 80
-            )
-            if is_explicit_role or is_chapter_pattern or is_tall_centered:
-                headings.append(
-                    ChapterHeadingEntry(
-                        page_idx=page.page_idx,
-                        text=text,
-                        y0=round(span.bbox.y0, 4),
-                        y1=round(span.bbox.y1, 4),
-                    )
-                )
-                break
-
+    headings = [
+        entry
+        for page in pages
+        if (entry := _find_page_heading(page, median_height=median_height, config=config)) is not None
+    ]
     return tuple(headings[: config.max_summary_items])
+
+
+def _is_margin_span(
+    span: TextSpanSignal,
+    *,
+    side: Literal["left", "right"],
+    config: BookContextConfig,
+) -> bool:
+    if not span.text.strip():
+        return False
+    if span.bbox.y0 < config.top_band_max_y or span.bbox.y1 > config.bottom_band_min_y:
+        return False
+    if side == "left":
+        return (span.role is RegionRole.SIDENOTE or span.bbox.x1 <= config.left_margin_max_x) and (
+            span.bbox.x1 <= 0.5
+        )
+    return (span.role is RegionRole.SIDENOTE or span.bbox.x0 >= config.right_margin_min_x) and (
+        span.bbox.x0 >= 0.5
+    )
+
+
+def _marginalia_pattern(pages: Sequence[PageStructuralSignal], config: BookContextConfig) -> str | None:
+    left_pages = sum(
+        1 for page in pages if any(_is_margin_span(s, side="left", config=config) for s in page.spans)
+    )
+    right_pages = sum(
+        1 for page in pages if any(_is_margin_span(s, side="right", config=config) for s in page.spans)
+    )
+    if left_pages >= config.min_recurring_pages and right_pages >= config.min_recurring_pages:
+        return f"outer marginalia columns (left={left_pages}, right={right_pages} pages)"
+    if left_pages >= config.min_recurring_pages:
+        return f"left marginalia column ({left_pages}/{len(pages)} pages)"
+    if right_pages >= config.min_recurring_pages:
+        return f"right marginalia column ({right_pages}/{len(pages)} pages)"
+    return None
+
+
+def _matter_transition_patterns(
+    pages: Sequence[PageStructuralSignal],
+    page_numbers: PageNumberPattern,
+) -> list[str]:
+    patterns: list[str] = []
+    front_pages = [p.page_idx for p in pages if p.page_kind in _FRONT_MATTER_KINDS]
+    body_pages = [p.page_idx for p in pages if p.page_kind in {PageKind.BODY, PageKind.CHAPTER_OPENING}]
+    back_pages = [p.page_idx for p in pages if p.page_kind in _BACK_MATTER_KINDS]
+
+    if front_pages and body_pages and max(front_pages) < min(body_pages):
+        patterns.append(f"front-matter to body transition after page {max(front_pages)}")
+    elif page_numbers.roman_count > 0 and page_numbers.arabic_count > 0:
+        patterns.append("front-matter roman numerals transitioning to arabic body numbering")
+
+    if body_pages and back_pages and max(body_pages) < min(back_pages):
+        patterns.append(f"body to back-matter transition at page {min(back_pages)}")
+    return patterns
 
 
 def _synthesize_recurring_patterns(
@@ -595,51 +698,11 @@ def _synthesize_recurring_patterns(
     if drop_cap_pages >= config.min_recurring_pages:
         patterns.append(f"drop caps ({drop_cap_pages}/{len(pages)} pages)")
 
-    left_margin_pages = 0
-    right_margin_pages = 0
-    for page in pages:
-        has_left = any(
-            (span.role is RegionRole.SIDENOTE or span.bbox.x1 <= config.left_margin_max_x)
-            and span.bbox.y0 >= config.top_band_max_y
-            and span.bbox.y1 <= config.bottom_band_min_y
-            and span.bbox.x1 <= 0.5
-            and bool(span.text.strip())
-            for span in page.spans
-        )
-        has_right = any(
-            (span.role is RegionRole.SIDENOTE or span.bbox.x0 >= config.right_margin_min_x)
-            and span.bbox.y0 >= config.top_band_max_y
-            and span.bbox.y1 <= config.bottom_band_min_y
-            and span.bbox.x0 >= 0.5
-            and bool(span.text.strip())
-            for span in page.spans
-        )
-        if has_left:
-            left_margin_pages += 1
-        if has_right:
-            right_margin_pages += 1
+    marginalia = _marginalia_pattern(pages, config)
+    if marginalia is not None:
+        patterns.append(marginalia)
 
-    if left_margin_pages >= config.min_recurring_pages and right_margin_pages >= config.min_recurring_pages:
-        patterns.append(
-            f"outer marginalia columns (left={left_margin_pages}, right={right_margin_pages} pages)"
-        )
-    elif left_margin_pages >= config.min_recurring_pages:
-        patterns.append(f"left marginalia column ({left_margin_pages}/{len(pages)} pages)")
-    elif right_margin_pages >= config.min_recurring_pages:
-        patterns.append(f"right marginalia column ({right_margin_pages}/{len(pages)} pages)")
-
-    front_pages = [p.page_idx for p in pages if p.page_kind in _FRONT_MATTER_KINDS]
-    body_pages = [p.page_idx for p in pages if p.page_kind in {PageKind.BODY, PageKind.CHAPTER_OPENING}]
-    back_pages = [p.page_idx for p in pages if p.page_kind in _BACK_MATTER_KINDS]
-
-    if front_pages and body_pages and max(front_pages) < min(body_pages):
-        patterns.append(f"front-matter to body transition after page {max(front_pages)}")
-    elif page_numbers.roman_count > 0 and page_numbers.arabic_count > 0:
-        patterns.append("front-matter roman numerals transitioning to arabic body numbering")
-
-    if body_pages and back_pages and max(body_pages) < min(back_pages):
-        patterns.append(f"body to back-matter transition at page {min(back_pages)}")
-
+    patterns.extend(_matter_transition_patterns(pages, page_numbers))
     return tuple(patterns[: config.max_summary_items])
 
 
