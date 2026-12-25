@@ -2920,6 +2920,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/autolabel/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run Autolabel
+         * @description Validate and enqueue a multi-model consensus auto-labeling job.
+         */
+        post: operations["run_autolabel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/autolabel/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Autolabel Proposals
+         * @description List append-only autolabel proposals filtered by page, run, or status.
+         */
+        get: operations["list_autolabel_proposals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/autolabel/disagreements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Autolabel Disagreements
+         * @description Return unresolved autolabel disagreements for the project or a specific run.
+         */
+        get: operations["list_autolabel_disagreements"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/autolabel/proposals/{proposal_id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply Autolabel Proposal
+         * @description Explicitly apply a reviewed proposal through the provenance-guarded page store.
+         */
+        post: operations["apply_autolabel_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications/stream": {
         parameters: {
             query?: never;
@@ -3553,6 +3633,157 @@ export interface components {
             /** Job Id */
             job_id: string;
         };
+        /** AutolabelApplyRequest */
+        AutolabelApplyRequest: {
+            /** Actor */
+            actor?: string | null;
+            /** Provenance Tier */
+            provenance_tier?: ("human_gold" | "llm_silver" | "mixed") | null;
+        };
+        /** AutolabelApplyResponse */
+        AutolabelApplyResponse: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Page Idx */
+            page_idx: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "auto_applied" | "disagreed" | "rejected" | "needs_review" | "refused_sealed_eval";
+            /** Provenance Tier */
+            provenance_tier: string;
+            /** Actor */
+            actor: string;
+        };
+        /** AutolabelDisagreementsResponse */
+        AutolabelDisagreementsResponse: {
+            /** Project Id */
+            project_id: string;
+            /** Disagreements */
+            disagreements: components["schemas"]["DisagreementItemModel"][];
+            /** Total */
+            total: number;
+        };
+        /** AutolabelProposalModel */
+        AutolabelProposalModel: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Page Idx */
+            page_idx: number;
+            /** Model Ids */
+            model_ids: string[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "auto_applied" | "disagreed" | "rejected" | "needs_review" | "refused_sealed_eval";
+            /** Can Auto Apply */
+            can_auto_apply: boolean;
+            /** Agreement Score */
+            agreement_score: number;
+            /** Created At */
+            created_at: string;
+            /** Words */
+            words?: components["schemas"]["ConsensusWordModel"][];
+            /** Regions */
+            regions?: components["schemas"]["ConsensusRegionModel"][];
+            page_kind?: components["schemas"]["ConsensusPageKindModel"] | null;
+            /** Disagreements */
+            disagreements?: components["schemas"]["DisagreementItemModel"][];
+            /** Applied At */
+            applied_at?: string | null;
+            /** Applied Actor */
+            applied_actor?: string | null;
+            /** Provenance Tier */
+            provenance_tier?: string | null;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+        };
+        /** AutolabelProposalsResponse */
+        AutolabelProposalsResponse: {
+            /** Project Id */
+            project_id: string;
+            /** Proposals */
+            proposals: components["schemas"]["AutolabelProposalModel"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * AutolabelRunRequest
+         * @description Request body for ``POST /api/projects/{project_id}/autolabel/run``.
+         */
+        AutolabelRunRequest: {
+            /** Models */
+            models: string[];
+            /** Page Indices */
+            page_indices?: number[] | null;
+            /**
+             * Agreement Threshold
+             * @default 0.85
+             */
+            agreement_threshold: number;
+            /**
+             * Min Models
+             * @default 2
+             */
+            min_models: number;
+            /**
+             * Auto Apply
+             * @default false
+             */
+            auto_apply: boolean;
+            /**
+             * Enable Book Context
+             * @default true
+             */
+            enable_book_context: boolean;
+            tasks?: components["schemas"]["AutolabelTaskFlagsModel"];
+            /** Run Id */
+            run_id?: string | null;
+        };
+        /**
+         * AutolabelRunResponse
+         * @description ``202 Accepted`` response when an autolabel job is enqueued.
+         */
+        AutolabelRunResponse: {
+            /** Job Id */
+            job_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Project Id */
+            project_id: string;
+            /**
+             * Status
+             * @default queued
+             */
+            status: string;
+        };
+        /** AutolabelTaskFlagsModel */
+        AutolabelTaskFlagsModel: {
+            /**
+             * Ocr
+             * @default true
+             */
+            ocr: boolean;
+            /**
+             * Layout
+             * @default true
+             */
+            layout: boolean;
+            /**
+             * Page Kind
+             * @default true
+             */
+            page_kind: boolean;
+        };
         /** AutomationState */
         AutomationState: {
             /** Revision */
@@ -3742,6 +3973,46 @@ export interface components {
              * @enum {string}
              */
             status: "confirmed" | "not_loaded" | "store_unavailable" | "persist_failed";
+        };
+        /** ConsensusPageKindModel */
+        ConsensusPageKindModel: {
+            /** Kind */
+            kind: string;
+            /** Confidence */
+            confidence: number;
+            /** Agreement Score */
+            agreement_score: number;
+            /** Supporting Models */
+            supporting_models: string[];
+        };
+        /** ConsensusRegionModel */
+        ConsensusRegionModel: {
+            /** Role */
+            role: string;
+            bbox: components["schemas"]["NormalizedBBoxModel"];
+            /** Confidence */
+            confidence: number;
+            /** Agreement Score */
+            agreement_score: number;
+            /** Supporting Models */
+            supporting_models: string[];
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+        };
+        /** ConsensusWordModel */
+        ConsensusWordModel: {
+            /** Text */
+            text: string;
+            bbox: components["schemas"]["NormalizedBBoxModel"];
+            /** Confidence */
+            confidence: number;
+            /** Agreement Score */
+            agreement_score: number;
+            /** Supporting Models */
+            supporting_models: string[];
         };
         /**
          * ConsolidatedSourceText
@@ -4097,6 +4368,35 @@ export interface components {
             scope: string;
             /** Device */
             device: string;
+        };
+        /** DisagreementItemModel */
+        DisagreementItemModel: {
+            /** Disagreement Id */
+            disagreement_id: string;
+            /** Page Idx */
+            page_idx: number;
+            /** Proposal Id */
+            proposal_id: string;
+            /**
+             * Target Kind
+             * @enum {string}
+             */
+            target_kind: "word" | "region" | "page_kind" | "page";
+            /**
+             * Reason
+             * @enum {string}
+             */
+            reason: "text_mismatch" | "bbox_shift" | "label_conflict" | "missing_detection" | "low_confidence" | "single_model_only";
+            /** Agreement Score */
+            agreement_score: number;
+            bbox?: components["schemas"]["NormalizedBBoxModel"] | null;
+            /** Candidates */
+            candidates?: components["schemas"]["ModelCandidateOutputModel"][];
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
         };
         /** EditRegionRequest */
         EditRegionRequest: {
@@ -5505,6 +5805,26 @@ export interface components {
              */
             direction: "left" | "right";
         };
+        /** ModelCandidateOutputModel */
+        ModelCandidateOutputModel: {
+            /** Model Id */
+            model_id: string;
+            /**
+             * Text
+             * @default
+             */
+            text: string;
+            /** Role */
+            role?: string | null;
+            /** Page Kind */
+            page_kind?: string | null;
+            bbox?: components["schemas"]["NormalizedBBoxModel"] | null;
+            /**
+             * Confidence
+             * @default 0
+             */
+            confidence: number;
+        };
         /**
          * ModelRun
          * @description Reproducibility metadata for a model-generated proposal.
@@ -5534,6 +5854,17 @@ export interface components {
          * @enum {string}
          */
         ModelRunPurpose: "ocr" | "page_region";
+        /** NormalizedBBoxModel */
+        NormalizedBBoxModel: {
+            /** X0 */
+            x0: number;
+            /** Y0 */
+            y0: number;
+            /** X1 */
+            x1: number;
+            /** Y1 */
+            y1: number;
+        };
         /**
          * NudgeBboxRequest
          * @description Spec §2 lines 316-321.
@@ -6884,6 +7215,8 @@ export interface components {
         ReviewQueueResponse: {
             /** Kinds */
             kinds: components["schemas"]["ReviewQueueKindEntry"][];
+            /** Autolabel Disagreements */
+            autolabel_disagreements?: components["schemas"]["DisagreementItemModel"][];
         };
         /**
          * ReviewState
@@ -11911,6 +12244,146 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ReviewQueueResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_autolabel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutolabelRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutolabelRunResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_autolabel_proposals: {
+        parameters: {
+            query?: {
+                page_idx?: number | null;
+                run_id?: string | null;
+                status?: ("proposed" | "auto_applied" | "disagreed" | "rejected" | "needs_review" | "refused_sealed_eval") | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutolabelProposalsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_autolabel_disagreements: {
+        parameters: {
+            query?: {
+                page_idx?: number | null;
+                run_id?: string | null;
+            };
+            header?: never;
+            path: {
+                project_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutolabelDisagreementsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    apply_autolabel_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["AutolabelApplyRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutolabelApplyResponse"];
                 };
             };
             /** @description Validation Error */
