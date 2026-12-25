@@ -212,6 +212,16 @@ class GlyphAnnotationsModel(BaseModel):
     source: Literal["human", "predicted", "human_confirmed"] = "human"
 
 
+class StylePredictionModel(BaseModel):
+    """One font/italic style prediction on a word — never persisted into ``text_style_labels``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    confidence: float
+    source: Literal["predicted"] = "predicted"
+
+
 class WordMatch(BaseModel):
     """Per-word match result — spec §1 ``WordMatch``."""
 
@@ -247,6 +257,9 @@ class WordMatch(BaseModel):
     # Classifier predictions — NOT persisted; regenerated on each page fetch.
     # Rendered as greyed-out chips in the UI (spec §5.1).
     glyph_predictions: GlyphAnnotationsModel | None = None
+    # Font/italic style predictions from optional DocTR style classifier —
+    # never mutates ``text_style_labels`` directly.
+    style_predictions: list[StylePredictionModel] | None = None
 
 
 class LineMatch(BaseModel):
@@ -442,5 +455,6 @@ __all__ = [
     "RegionProposalView",
     "RegionView",
     "Selection",
+    "StylePredictionModel",
     "WordMatch",
 ]

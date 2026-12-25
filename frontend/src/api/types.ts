@@ -848,6 +848,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{project_id}/pages/{page_index}/style-proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Page Style Proposals
+         * @description List font/italic style proposals for one page with their latest decisions.
+         */
+        get: operations["get_page_style_proposals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{project_id}/pages/{page_index}/style-proposals/{proposal_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Page Style Proposal
+         * @description Append a human decision for a style proposal on ``page_index``.
+         */
+        post: operations["decide_page_style_proposal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{project_id}/pages/{page_index}/undo": {
         parameters: {
             query?: never;
@@ -7184,7 +7224,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "page_kind" | "region" | "word" | "typography" | "glyph";
+            kind: "page_kind" | "region" | "word" | "typography" | "glyph" | "style";
             /** Outstanding */
             outstanding: number;
             /** Total */
@@ -7192,7 +7232,7 @@ export interface components {
             /** Available */
             available: boolean;
             /** Blocked By */
-            blocked_by: ("page_kind" | "region" | "word" | "typography" | "glyph") | null;
+            blocked_by: ("page_kind" | "region" | "word" | "typography" | "glyph" | "style") | null;
             /** First Page Index */
             first_page_index: number | null;
             /**
@@ -7780,11 +7820,108 @@ export interface components {
             job_id: string;
         };
         /**
+         * StyleDecisionRequest
+         * @description Record a human decision on a style proposal.
+         */
+        StyleDecisionRequest: {
+            /** Run Id */
+            run_id: string;
+            disposition: components["schemas"]["StyleDisposition"];
+            /** Applied Label */
+            applied_label?: string | null;
+            /**
+             * Actor
+             * @default default
+             */
+            actor: string;
+        };
+        /**
+         * StyleDecisionResponse
+         * @description The recorded style decision.
+         */
+        StyleDecisionResponse: {
+            /** Decision Id */
+            decision_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Proposal Id */
+            proposal_id: string;
+            disposition: components["schemas"]["StyleDisposition"];
+            /** Applied Label */
+            applied_label?: string | null;
+            /** Actor */
+            actor: string;
+            /** Decided At */
+            decided_at: string;
+        };
+        /**
+         * StyleDisposition
+         * @description What a person decided about one style proposal.
+         * @enum {string}
+         */
+        StyleDisposition: "accepted" | "rejected" | "reopened";
+        /**
          * StyleLabel
          * @description Visible typography labels in the canonical interchange contract.
          * @enum {string}
          */
         StyleLabel: "italic" | "bold" | "small_caps" | "letter_spaced" | "superscript" | "subscript" | "underline" | "font_blackletter" | "font_antiqua" | "font_upright_in_italic" | "font_other_reviewed";
+        /**
+         * StylePredictionModel
+         * @description One font/italic style prediction on a word — never persisted into ``text_style_labels``.
+         */
+        StylePredictionModel: {
+            /** Label */
+            label: string;
+            /** Confidence */
+            confidence: number;
+            /**
+             * Source
+             * @default predicted
+             * @constant
+             */
+            source: "predicted";
+        };
+        /**
+         * StyleProposalView
+         * @description One style proposal on a page joined with its latest human decision.
+         */
+        StyleProposalView: {
+            /** Proposal Id */
+            proposal_id: string;
+            /** Run Id */
+            run_id: string;
+            /** Page Index */
+            page_index: number;
+            /** Line Index */
+            line_index: number;
+            /** Word Index */
+            word_index: number;
+            /** Word Id */
+            word_id?: string | null;
+            /** Predicted Label */
+            predicted_label: string;
+            /** Confidence */
+            confidence: number;
+            /** Source */
+            source: string;
+            /** Disposition */
+            disposition?: string | null;
+            /** Applied Label */
+            applied_label?: string | null;
+            /** Decided At */
+            decided_at?: string | null;
+        };
+        /**
+         * StyleProposalsResponse
+         * @description All style proposals for a page, with their latest decisions.
+         */
+        StyleProposalsResponse: {
+            /** Page Index */
+            page_index: number;
+            /** Proposals */
+            proposals: components["schemas"]["StyleProposalView"][];
+        };
         /**
          * StyleSpan
          * @description One independent style over a half-open grapheme range.
@@ -8541,6 +8678,8 @@ export interface components {
             char_bboxes?: components["schemas"]["BBox"][] | null;
             glyph_annotations?: components["schemas"]["GlyphAnnotationsModel"] | null;
             glyph_predictions?: components["schemas"]["GlyphAnnotationsModel"] | null;
+            /** Style Predictions */
+            style_predictions?: components["schemas"]["StylePredictionModel"][] | null;
         };
         /**
          * WordRef
@@ -9529,6 +9668,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GlyphBulkMarkResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_page_style_proposals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                page_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StyleProposalsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_page_style_proposal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                project_id: string;
+                page_index: number;
+                proposal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StyleDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StyleDecisionResponse"];
                 };
             };
             /** @description Validation Error */

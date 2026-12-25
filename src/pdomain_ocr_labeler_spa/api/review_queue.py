@@ -56,6 +56,7 @@ from ..core.regions.decision_log import RegionDecisionLog
 from ..core.regions.proposal_log import RegionProposalLog
 from ..core.regions.resolver import is_undecided
 from ..core.review_counts import WordReviewCountsJournal
+from ..core.styles import StyleDecisionLog, StyleProposalLog, is_style_undecided
 from ..core.typography_review import ImportedTextValidationLog, stable_page_id
 from ..core.typography_review_counts import TypographyReviewCountsJournal
 from .autolabel import DisagreementItemModel, disagreement_to_model
@@ -74,7 +75,7 @@ if TYPE_CHECKING:
 
 router = APIRouter(prefix="/api/projects", tags=["review-queue"])
 
-_ReviewQueueKindName = Literal["page_kind", "region", "word", "typography", "glyph"]
+_ReviewQueueKindName = Literal["page_kind", "region", "word", "typography", "glyph", "style"]
 
 _GLYPH_UNAVAILABLE_REASON = "no glyph predictor is wired"
 
@@ -503,6 +504,21 @@ def _glyph_entry() -> ReviewQueueKindEntry:
     )
 
 
+def _style_entry(project: Project) -> ReviewQueueKindEntry:
+    """The ``style`` entry: undecided font/italic style proposals from DocTR."""
+    proposals = StyleProposalLog(project.project_root).proposals()
+    latest_decisions = StyleDecisionLog(project.project_root).latest_by_proposal()
+    undecided = [p for p in proposals if is_style_undecided(latest_decisions.get((p.proposal_id, p.run_id)))]
+    return ReviewQueueKindEntry(
+        kind="style",
+        outstanding=len(undecided),
+        total=len(proposals),
+        available=True,
+        blocked_by=None,
+        first_page_index=min((p.page_index for p in undecided), default=None),
+    )
+
+
 @router.get(
     "/{project_id}/review-queue",
     response_model=ReviewQueueResponse,
@@ -537,13 +553,14 @@ def get_review_queue(
     word_entry, word_source = _word_entry(project, project_state, page_kind_rows_)
     typography_entry = _typography_entry(project, word_source, word_entry=word_entry)
     glyph_entry = _glyph_entry()
+    style_entry = _style_entry(project)
 
     autolabel_disagreements = [
         disagreement_to_model(item) for item in AutolabelProposalStore(project.project_root).disagreements()
     ]
 
     response = ReviewQueueResponse(
-        kinds=[page_kind_entry, region_entry, word_entry, typography_entry, glyph_entry],
+        kinds=[page_kind_entry, region_entry, word_entry, typography_entry, glyph_entry, style_entry],
         autolabel_disagreements=autolabel_disagreements,
     )
     return JSONResponse(status_code=200, content=response.model_dump(mode="json"))

@@ -28,6 +28,7 @@ export const REVIEW_QUEUE_KIND_ORDER: readonly ReviewQueueKindName[] = [
   "word",
   "typography",
   "glyph",
+  "style",
 ] as const;
 
 /** Human label for a kind, used everywhere one is shown to a person. */
@@ -37,6 +38,7 @@ export const REVIEW_QUEUE_KIND_LABELS: Record<ReviewQueueKindName, string> = {
   word: "Word",
   typography: "Typography",
   glyph: "Glyph",
+  style: "Style",
 };
 
 /**

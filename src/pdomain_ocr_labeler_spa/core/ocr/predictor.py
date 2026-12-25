@@ -60,6 +60,7 @@ class PredictorKey:
     detection_key: str
     recognition_key: str
     hf_revision: str | None
+    style_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,11 +138,14 @@ class PredictorCache:
         detection_key: str,
         recognition_key: str,
         hf_revision: str | None,
+        *,
+        style_model: str | None = None,
     ) -> Any:
         key = PredictorKey(
             detection_key=detection_key,
             recognition_key=recognition_key,
             hf_revision=hf_revision,
+            style_model=style_model,
         )
         with self._lock:
             cached = self._cache.get(key)
@@ -178,12 +182,16 @@ class PredictorCache:
         """
         doctr_support = importlib.import_module("pdomain_book_tools.ocr.doctr_support")
 
+        style_kwargs: dict[str, Any] = {}
+        if key.style_model is not None:
+            style_kwargs["style_model"] = key.style_model
+
         # Stock fast-path: both keys are the literal string "stock"
         # (the GET /api/ocr-config DTO contract — see
         # docs/architecture/01-data-models.md §OCRModelOption). No resolver call
         # needed.
         if key.detection_key == "stock" and key.recognition_key == "stock":
-            return doctr_support.get_default_doctr_predictor()
+            return doctr_support.get_default_doctr_predictor(**style_kwargs)
 
         weights = self._weights_resolver(key.detection_key, key.recognition_key, key.hf_revision)
         if weights is None:
@@ -196,12 +204,13 @@ class PredictorCache:
                 key.recognition_key,
                 key.hf_revision,
             )
-            return doctr_support.get_default_doctr_predictor()
+            return doctr_support.get_default_doctr_predictor(**style_kwargs)
 
         predictor = doctr_support.get_finetuned_torch_doctr_predictor(
             weights.detection_path,
             weights.recognition_path,
             vocab=weights.recognition_vocab,
+            **style_kwargs,
         )
         if predictor is None:
             raise PredictorBuildError(

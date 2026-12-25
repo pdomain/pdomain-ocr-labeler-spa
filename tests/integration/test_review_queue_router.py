@@ -202,6 +202,7 @@ def test_kinds_are_returned_in_the_order_the_work_happens(loaded_client: TestCli
         "word",
         "typography",
         "glyph",
+        "style",
     ]
 
 

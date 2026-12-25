@@ -51,6 +51,12 @@ from ..core.regions.models import ProposalRun, RegionProposal
 from ..core.regions.proposal_log import RegionProposalLog
 from ..core.regions.resolver import resolve_regions
 from ..core.selection import SelectionMode, apply_selection
+from ..core.styles import (
+    StyleDecision,
+    StyleDecisionLog,
+    StyleDisposition,
+    StyleProposalLog,
+)
 from ..settings import Settings
 from ._page_content import restore_saved_page_after_isolation
 from .dependencies import (
@@ -3417,6 +3423,152 @@ def _resolve_page_object_for_pages(pstate: PageState | None) -> Page | None:
     return None
 
 
+class StyleProposalView(BaseModel):
+    """One style proposal on a page joined with its latest human decision."""
+
+    proposal_id: str
+    run_id: str
+    page_index: int
+    line_index: int
+    word_index: int
+    word_id: str | None = None
+    predicted_label: str
+    confidence: float
+    source: str
+    disposition: str | None = None
+    applied_label: str | None = None
+    decided_at: str | None = None
+
+
+class StyleProposalsResponse(BaseModel):
+    """All style proposals for a page, with their latest decisions."""
+
+    page_index: int
+    proposals: list[StyleProposalView]
+
+
+class StyleDecisionRequest(BaseModel):
+    """Record a human decision on a style proposal."""
+
+    run_id: str
+    disposition: StyleDisposition
+    applied_label: str | None = None
+    actor: str = "default"
+
+
+class StyleDecisionResponse(BaseModel):
+    """The recorded style decision."""
+
+    decision_id: str
+    run_id: str
+    proposal_id: str
+    disposition: StyleDisposition
+    applied_label: str | None = None
+    actor: str
+    decided_at: str
+
+
+@router.get(
+    "/{page_index}/style-proposals",
+    response_model=StyleProposalsResponse,
+    operation_id="get_page_style_proposals",
+)
+def get_page_style_proposals(
+    project_id: str,
+    page_index: int,
+    project_state: ProjectState = Depends(get_project_state),
+) -> JSONResponse | StyleProposalsResponse:
+    """List font/italic style proposals for one page with their latest decisions."""
+    err = _check_project_and_page(project_id, page_index, project_state)
+    if err is not None:
+        return err
+    project = project_state.loaded_project
+    assert project is not None
+
+    raw_proposals = StyleProposalLog(project.project_root).proposals_for_page(page_index)
+    latest_decisions = StyleDecisionLog(project.project_root).latest_by_proposal()
+    items: list[StyleProposalView] = []
+    for p in raw_proposals:
+        dec = latest_decisions.get((p.proposal_id, p.run_id))
+        items.append(
+            StyleProposalView(
+                proposal_id=p.proposal_id,
+                run_id=p.run_id,
+                page_index=p.page_index,
+                line_index=p.line_index,
+                word_index=p.word_index,
+                word_id=p.word_id,
+                predicted_label=p.predicted_label,
+                confidence=p.confidence,
+                source=p.source,
+                disposition=dec.disposition.value if dec is not None else None,
+                applied_label=dec.applied_label if dec is not None else None,
+                decided_at=dec.decided_at if dec is not None else None,
+            )
+        )
+    return StyleProposalsResponse(page_index=page_index, proposals=items)
+
+
+@router.post(
+    "/{page_index}/style-proposals/{proposal_id}/decision",
+    response_model=StyleDecisionResponse,
+    operation_id="decide_page_style_proposal",
+)
+def decide_page_style_proposal(
+    project_id: str,
+    page_index: int,
+    proposal_id: str,
+    body: StyleDecisionRequest,
+    project_state: ProjectState = Depends(get_project_state),
+) -> JSONResponse | StyleDecisionResponse:
+    """Append a human decision for a style proposal on ``page_index``."""
+    err = _check_project_and_page(project_id, page_index, project_state)
+    if err is not None:
+        return err
+    project = project_state.loaded_project
+    assert project is not None
+
+    page_proposals = StyleProposalLog(project.project_root).proposals_for_page(page_index, run_id=body.run_id)
+    if not any(p.proposal_id == proposal_id for p in page_proposals):
+        return JSONResponse(
+            status_code=404,
+            content=ApiError(
+                error="style_proposal_not_found",
+                message=f"style proposal not found: {proposal_id} (run_id={body.run_id})",
+            ).model_dump(),
+        )
+
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    try:
+        decision = StyleDecision(
+            decision_id=f"sdec-{uuid4().hex[:12]}",
+            run_id=body.run_id,
+            proposal_id=proposal_id,
+            disposition=body.disposition,
+            applied_label=body.applied_label,
+            actor=body.actor,
+            decided_at=datetime.now(UTC).isoformat(),
+        )
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=422,
+            content=ApiError(error="invalid_style_decision", message=str(exc)).model_dump(),
+        )
+
+    StyleDecisionLog(project.project_root).append(decision)
+    return StyleDecisionResponse(
+        decision_id=decision.decision_id,
+        run_id=decision.run_id,
+        proposal_id=decision.proposal_id,
+        disposition=decision.disposition,
+        applied_label=decision.applied_label,
+        actor=decision.actor,
+        decided_at=decision.decided_at,
+    )
+
+
 def install_pages_router(app) -> None:  # type: ignore[no-untyped-def]
     """Register the pages router. Called from ``bootstrap.build_app``."""
     app.include_router(router)
@@ -3439,6 +3591,10 @@ __all__ = [
     "SavePageRequest",
     "SavePageResponse",
     "SaveProjectResponse",
+    "StyleDecisionRequest",
+    "StyleDecisionResponse",
+    "StyleProposalView",
+    "StyleProposalsResponse",
     "UpdateSelectionRequest",
     "_build_history_info",
     "_build_image_url",

@@ -47,6 +47,7 @@ from .models import (
     LineMatch,
     MatchStatus,
     PageSource,
+    StylePredictionModel,
     WordMatch,
 )
 
@@ -298,6 +299,23 @@ def _word_to_word_match(
         if glyph_predictions_map is not None and sidecar_key in glyph_predictions_map:
             glyph_predictions = _glyph_from_sidecar(glyph_predictions_map.get(sidecar_key))
 
+        style_predictions: list[StylePredictionModel] | None = None
+        raw_style_preds = getattr(word_obj, "style_predictions", None)
+        if isinstance(raw_style_preds, list) and raw_style_preds:
+            parsed_styles: list[StylePredictionModel] = []
+            for item in raw_style_preds:
+                if isinstance(item, StylePredictionModel):
+                    parsed_styles.append(item)
+                elif isinstance(item, dict) and "label" in item and "confidence" in item:
+                    parsed_styles.append(
+                        StylePredictionModel(
+                            label=str(item["label"]),
+                            confidence=float(item["confidence"]),
+                        )
+                    )
+            if parsed_styles:
+                style_predictions = parsed_styles
+
         word_id: str | None = None
         if stable_identity is not None:
             from .typography_review import stable_word_id
@@ -325,6 +343,7 @@ def _word_to_word_match(
             char_bboxes=char_bboxes,
             glyph_annotations=glyph_annotations,
             glyph_predictions=glyph_predictions,
+            style_predictions=style_predictions,
         )
     except Exception:
         log.debug("_word_to_word_match: failed for line=%d word=%d", line_index, word_index, exc_info=True)

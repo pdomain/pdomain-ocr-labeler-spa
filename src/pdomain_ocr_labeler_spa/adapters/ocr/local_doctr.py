@@ -33,6 +33,7 @@ import tempfile
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -55,6 +56,7 @@ from ...core.page_state import (
 )
 from ...core.persistence.ground_truth import find_ground_truth_text
 from ...core.review_counts import append_word_review_counts_best_effort
+from ...core.styles import StyleProposal, StyleProposalLog, StyleProposalRun
 from .base import OCRProvenance
 
 logger = logging.getLogger(__name__)
@@ -334,6 +336,167 @@ class LocalDoctrOCR:
         )
 
 
+_STYLE_LABEL_ALIASES: dict[str, str] = {
+    "italic": "italics",
+    "italics": "italics",
+    "regular": "regular",
+    "normal": "regular",
+    "bold": "bold",
+    "small_caps": "small caps",
+    "small caps": "small caps",
+}
+
+
+def _normalize_predicted_style_label(raw_label: str) -> str:
+    cleaned = raw_label.strip().lower()
+    return _STYLE_LABEL_ALIASES.get(cleaned, cleaned)
+
+
+def _iter_page_line_words(page_obj: Any) -> list[tuple[int, int, Any]]:
+    """Yield ``(line_index, word_index, word)`` from a Page without mutating it."""
+    lines = getattr(page_obj, "lines", None)
+    if lines is None:
+        return []
+    result: list[tuple[int, int, Any]] = []
+    for li, line in enumerate(lines):
+        words = getattr(line, "words", None)
+        if words is None:
+            words = getattr(line, "items", None) or []
+        for wi, word in enumerate(words):
+            result.append((li, wi, word))
+    return result
+
+
+def _parse_single_style_prediction(raw: Any) -> tuple[str, float] | None:
+    if isinstance(raw, tuple | list) and len(raw) >= 2:
+        label, conf = str(raw[0]).strip(), float(raw[1])
+        if label and 0.0 <= conf <= 1.0:
+            return _normalize_predicted_style_label(label), conf
+    if isinstance(raw, dict) and "label" in raw and "confidence" in raw:
+        label, conf = str(raw["label"]).strip(), float(raw["confidence"])
+        if label and 0.0 <= conf <= 1.0:
+            return _normalize_predicted_style_label(label), conf
+    return None
+
+
+def _crop_word_for_style(cv2_image: Any, word: Any) -> Any | None:
+    bbox = getattr(word, "bounding_box", None)
+    if bbox is None or cv2_image is None:
+        return None
+    height, width = cv2_image.shape[:2]
+    tl = getattr(bbox, "top_left", None)
+    br = getattr(bbox, "bottom_right", None)
+    if tl is None or br is None:
+        return None
+    is_norm = bool(getattr(bbox, "is_normalized", False))
+    x1 = round(float(tl.x) * width) if is_norm else round(float(tl.x))
+    y1 = round(float(tl.y) * height) if is_norm else round(float(tl.y))
+    x2 = round(float(br.x) * width) if is_norm else round(float(br.x))
+    y2 = round(float(br.y) * height) if is_norm else round(float(br.y))
+    x1 = max(0, min(x1, width))
+    x2 = max(0, min(x2, width))
+    y1 = max(0, min(y1, height))
+    y2 = max(0, min(y2, height))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return cv2_image[y1:y2, x1:x2]
+
+
+def _attach_style_predictions(
+    *,
+    page_obj: Any,
+    predictor: Any,
+    cv2_image: Any,
+    page_index: int,
+    project_root: Path,
+    style_model: str | None,
+) -> None:
+    """Attach optional DocTR font/italic style predictions to Word.style_predictions.
+
+    Never mutates ``Word.text_style_labels`` directly; predictions are stored
+    on the non-ground-truth ``style_predictions`` attribute and journaled to
+    ``StyleProposalLog`` for human review.
+    """
+    font_style_predictor = getattr(predictor, "font_style_predictor", None)
+    if style_model is None and font_style_predictor is None:
+        return
+
+    indexed_words = _iter_page_line_words(page_obj)
+    if not indexed_words:
+        return
+
+    per_word_preds: dict[tuple[int, int], tuple[str, float]] = {}
+    words_needing_crop: list[tuple[int, int, Any, Any]] = []
+
+    for li, wi, word in indexed_words:
+        raw_attr = getattr(word, "font_style", None)
+        if raw_attr is None:
+            raw_attr = getattr(word, "style_prediction", None)
+        parsed = _parse_single_style_prediction(raw_attr)
+        if parsed is not None:
+            per_word_preds[(li, wi)] = parsed
+        elif callable(font_style_predictor) and cv2_image is not None:
+            crop = _crop_word_for_style(cv2_image, word)
+            if crop is not None:
+                words_needing_crop.append((li, wi, word, crop))
+
+    if words_needing_crop and callable(font_style_predictor):
+        try:
+            raw_batch = font_style_predictor([crop for _, _, _, crop in words_needing_crop])
+            if isinstance(raw_batch, list | tuple):
+                for (li, wi, _word, _crop), raw_pred in zip(words_needing_crop, raw_batch, strict=False):
+                    parsed = _parse_single_style_prediction(raw_pred)
+                    if parsed is not None:
+                        per_word_preds[(li, wi)] = parsed
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "font_style_predictor failed for page=%d: %s",
+                page_index,
+                exc,
+            )
+
+    if not per_word_preds:
+        return
+
+    run_id = f"style-{uuid.uuid4().hex[:12]}"
+    created_at = datetime.now(UTC).isoformat()
+    proposals: list[StyleProposal] = []
+    word_map = {(li, wi): word for li, wi, word in indexed_words}
+
+    for (li, wi), (label, conf) in sorted(per_word_preds.items()):
+        word = word_map[(li, wi)]
+        object.__setattr__(
+            word,
+            "style_predictions",
+            [{"label": label, "confidence": conf, "source": "predicted"}],
+        )
+        proposals.append(
+            StyleProposal(
+                proposal_id=f"{run_id}-p{page_index}-l{li}-w{wi}",
+                run_id=run_id,
+                page_index=page_index,
+                line_index=li,
+                word_index=wi,
+                word_id=getattr(word, "word_id", None),
+                predicted_label=label,
+                confidence=conf,
+            )
+        )
+
+    try:
+        log = StyleProposalLog(project_root)
+        log.append_run(
+            StyleProposalRun(
+                run_id=run_id,
+                model_id=style_model or "doctr_font_style",
+                created_at=created_at,
+            )
+        )
+        log.append_proposals(proposals)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("style proposal log write failed for page=%d: %s", page_index, exc)
+
+
 @dataclass
 class LocalDoctrPageLoader:
     """``PageLoader`` impl that runs DocTR via pdomain_book_tools.
@@ -391,6 +554,7 @@ class LocalDoctrPageLoader:
     cache_root: Path | None = None
     store: Any = None  # LabelerPageStore | None — write OCR result to event store
     image_path_resolver: Callable[[int], Path] | None = None
+    style_model: str | None = None
 
     def load_labeled(self, page_index: int) -> PageLoadOutcome | None:
         """Reload a stored page from the event store (the restart read path).
@@ -521,9 +685,17 @@ class LocalDoctrPageLoader:
         pristine source path share one code path; ``run_ocr`` owns the temp
         directory lifecycle.
         """
-        predictor = self.predictor_cache.get_or_create(
-            self.detection_key, self.recognition_key, self.hf_revision
-        )
+        if self.style_model is not None:
+            predictor = self.predictor_cache.get_or_create(
+                self.detection_key,
+                self.recognition_key,
+                self.hf_revision,
+                style_model=self.style_model,
+            )
+        else:
+            predictor = self.predictor_cache.get_or_create(
+                self.detection_key, self.recognition_key, self.hf_revision
+            )
 
         # Lazy import — keeps test collection torch-free; matches the
         # pattern in core/ocr/predictor._build.
@@ -558,6 +730,7 @@ class LocalDoctrPageLoader:
         # the image attached, ``word.refine_bbox(page.cv2_numpy_page_image)``
         # has nothing to refine against. ``reorganize_page`` re-derives the
         # paragraph/line/word hierarchy from the freshly OCR'd boxes.
+        cv2_image: Any = None
         try:
             import cv2
 
@@ -574,6 +747,15 @@ class LocalDoctrPageLoader:
                 image_path.name,
                 exc,
             )
+
+        _attach_style_predictions(
+            page_obj=page_obj,
+            predictor=predictor,
+            cv2_image=cv2_image,
+            page_index=page_index,
+            project_root=self.project.project_root,
+            style_model=self.style_model,
+        )
 
         # Ground-truth injection (legacy parity:
         # pd-ocr-labeler/operations/ocr/page_operations.py:363-364 +
