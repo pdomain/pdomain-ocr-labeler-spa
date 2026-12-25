@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from pdomain_ocr_labeler_spa.adapters.vision_llm.cloud import (
+    DEFAULT_ANTHROPIC_BASE_URL,
+    DEFAULT_OPENAI_BASE_URL,
+    AnthropicCloudConfig,
+    AnthropicVisionRunner,
+    MissingCredentialsError,
+    OpenAICloudConfig,
+    OpenAIVisionRunner,
+)
 from pdomain_ocr_labeler_spa.adapters.vision_llm.openai_compat import (
     OpenAICompatConfig,
     OpenAICompatVisionRunner,
@@ -62,6 +72,64 @@ def build_vision_runner(
                 model_name=model_name,
                 base_url=settings.autolabel_vllm_base_url,
                 api_key=settings.autolabel_vllm_api_key,
+                timeout_s=settings.autolabel_timeout_s,
+                max_concurrency=settings.autolabel_max_concurrency,
+                max_retries=settings.autolabel_max_retries,
+            ),
+            client=client,
+        )
+
+    if provider == "anthropic":
+        api_key = (
+            os.environ.get("PDLABELER_AUTOLABEL_ANTHROPIC_API_KEY")
+            or os.environ.get("ANTHROPIC_API_KEY")
+            or ""
+        ).strip()
+        if not api_key:
+            msg = (
+                f"{canonical_id}: missing Anthropic API key "
+                + "(set ANTHROPIC_API_KEY or PDLABELER_AUTOLABEL_ANTHROPIC_API_KEY)"
+            )
+            raise MissingCredentialsError(msg)
+        base_url = (
+            os.environ.get("PDLABELER_AUTOLABEL_ANTHROPIC_BASE_URL")
+            or os.environ.get("ANTHROPIC_BASE_URL")
+            or DEFAULT_ANTHROPIC_BASE_URL
+        ).strip()
+        return AnthropicVisionRunner(
+            AnthropicCloudConfig(
+                model_id=canonical_id,
+                model_name=model_name,
+                api_key=api_key,
+                base_url=base_url,
+                timeout_s=settings.autolabel_timeout_s,
+                max_concurrency=settings.autolabel_max_concurrency,
+                max_retries=settings.autolabel_max_retries,
+            ),
+            client=client,
+        )
+
+    if provider == "openai":
+        api_key = (
+            os.environ.get("PDLABELER_AUTOLABEL_OPENAI_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+        ).strip()
+        if not api_key:
+            msg = (
+                f"{canonical_id}: missing OpenAI API key "
+                + "(set OPENAI_API_KEY or PDLABELER_AUTOLABEL_OPENAI_API_KEY)"
+            )
+            raise MissingCredentialsError(msg)
+        base_url = (
+            os.environ.get("PDLABELER_AUTOLABEL_OPENAI_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or DEFAULT_OPENAI_BASE_URL
+        ).strip()
+        return OpenAIVisionRunner(
+            OpenAICloudConfig(
+                model_id=canonical_id,
+                model_name=model_name,
+                api_key=api_key,
+                base_url=base_url,
                 timeout_s=settings.autolabel_timeout_s,
                 max_concurrency=settings.autolabel_max_concurrency,
                 max_retries=settings.autolabel_max_retries,

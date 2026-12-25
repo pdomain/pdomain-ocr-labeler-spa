@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from pdomain_ocr_labeler_spa.adapters.vision_llm.cloud import (
+    DEFAULT_ANTHROPIC_BASE_URL,
+    DEFAULT_ANTHROPIC_VERSION,
+    DEFAULT_OPENAI_BASE_URL,
+    AnthropicCloudConfig,
+    AnthropicVisionRunner,
+    MissingCredentialsError,
+    OpenAICloudConfig,
+    OpenAIVisionRunner,
+)
 from pdomain_ocr_labeler_spa.adapters.vision_llm.openai_compat import (
     OpenAICompatConfig,
     OpenAICompatVisionRunner,
@@ -37,12 +47,20 @@ from pdomain_ocr_labeler_spa.adapters.vision_llm.registry import (
 )
 
 __all__ = [
+    "DEFAULT_ANTHROPIC_BASE_URL",
+    "DEFAULT_ANTHROPIC_VERSION",
+    "DEFAULT_OPENAI_BASE_URL",
     "AdapterHealth",
+    "AnthropicCloudConfig",
+    "AnthropicVisionRunner",
     "BookContextSummary",
     "IVisionModelRunner",
+    "MissingCredentialsError",
     "NormalizedBBox",
+    "OpenAICloudConfig",
     "OpenAICompatConfig",
     "OpenAICompatVisionRunner",
+    "OpenAIVisionRunner",
     "UnknownVisionProviderError",
     "VisionAdapterError",
     "VisionLabelRequest",
