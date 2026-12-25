@@ -1,6 +1,10 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 set positional-arguments
 
+[private]
+_wait-cpu:
+    @if command -v wait-for-cpu >/dev/null 2>&1; then wait-for-cpu; fi
+
 # Copy this wrapper and install-hooks with the shell setting to sibling justfiles.
 [private]
 _ai +args:
@@ -186,7 +190,7 @@ local-frontend-build:
     cp -r frontend/dist/. src/pdomain_ocr_labeler_spa/static/
     echo "Frontend bundled into src/pdomain_ocr_labeler_spa/static/"
 
-local-frontend-test:
+local-frontend-test: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai local-frontend-test; fi
@@ -291,7 +295,7 @@ frontend-dev:
     export PDOMAIN_FRONTEND_INSTALLED=1
     just --quiet _pnpm run dev
 
-frontend-test:
+frontend-test: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai frontend-test; fi
@@ -342,7 +346,7 @@ openapi-export:
     uv run python -c "import json, logging; logging.disable(logging.CRITICAL); from pdomain_ocr_labeler_spa.bootstrap import build_app; print(json.dumps(build_app().openapi(), indent=2))" > frontend/openapi.json
     just --quiet _pnpm exec openapi-typescript openapi.json -o src/api/types.ts
 
-typecheck:
+typecheck: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai typecheck; fi
@@ -381,7 +385,7 @@ update-hooks:
     uv run pre-commit autoupdate --freeze
     echo "✅ Hook revisions updated — review upstream release notes and the .pre-commit-config.yaml diff."
 
-test:
+test: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai test; fi
@@ -484,7 +488,7 @@ pip-audit-no-dev:
     bash scripts/pip-audit-with-manifest.sh --no-dev
 
 [default]
-ci:
+ci: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai ci; fi
@@ -498,7 +502,7 @@ ci:
     just --quiet agent-practice-sprawl --strict
 
 # Same full gate as ci.
-check:
+check: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai check; fi
@@ -581,7 +585,7 @@ format-check:
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai format-check; fi
     uv run ruff format --check
 
-frontend-typecheck:
+frontend-typecheck: _wait-cpu
     #!/usr/bin/env bash
     set -euo pipefail
     if [[ -n "${AI:-}" ]]; then exec just --quiet _ai frontend-typecheck; fi

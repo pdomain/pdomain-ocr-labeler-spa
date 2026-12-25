@@ -237,6 +237,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Canonical agent-verify checker copied from pdomain-ocr-cli; keep logic identical.
+"agent_verify/check.py" = ["PLR0911", "PLR0912", "PLR0915", "SIM108"]
 # Spec-aligned coordinate names (L/R/T/B) trigger E741 in tests.
 "tests/*" = ["E741"]
 # CLI scripts and fixture scripts — print() is the output mechanism.
