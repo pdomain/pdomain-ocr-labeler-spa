@@ -34,6 +34,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -151,6 +152,55 @@ def _register_page_in_project(
     store.save_project(proj_agg)
 
 
+def _publish_ocr_result(
+    *,
+    aggregate: Any,  # PageAggregate
+    page: Any,
+    page_index: int,
+    store: Any,  # LabelerPageStore
+    project: Any = None,
+    boundary_op: Literal["reocr", "rotate"] = "reocr",
+) -> None:
+    """Make a saved OCR aggregate the project's page at ``page_index``."""
+    content_hash = aggregate.record.provenance.nodes[aggregate.record.provenance.head_id].blob_refs[0]
+    page_id = aggregate.record.page_id
+
+    # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-review-
+    # next.md "A per-page count journal": a fresh OCR ingest writes the
+    # page's new head content through ``ocr_completed``, not
+    # ``save_page_content_to_store`` — so it must append its own counts row
+    # here or a reload/rotate/auto-rotate run that resets a previously
+    # validated page's words leaves the journal reporting the pre-reload
+    # count. Counts from *this* page, whose words are unvalidated by
+    # construction (a fresh OCR result carries no ``"validated"`` labels).
+    append_word_review_counts_best_effort(page=page, store=store, content_hash=content_hash)
+
+    # Register into the project aggregate so the restart read path can resolve
+    # page_index → page_id. Best-effort: a project-write failure must not lose
+    # the (already-saved) page aggregate.
+    if project is not None:
+        try:
+            link_replacement(
+                store,
+                project_id=project.project_id,
+                new_aggregate=aggregate,
+                page_index=page_index,
+                boundary_op=boundary_op,
+            )
+            _register_page_in_project(
+                store=store,
+                project_id=project.project_id,
+                page_id=page_id,
+                page_index=page_index,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "run_ocr: project-aggregate registration failed for page=%d: %s",
+                page_index,
+                exc,
+            )
+
+
 def _ingest_ocr_result(
     *,
     page: Any,
@@ -162,11 +212,15 @@ def _ingest_ocr_result(
     tool: str = "doctr",
     boundary_op: Literal["reocr", "rotate"] = "reocr",
     exchange_identity: OcrExchangeIdentity | None = None,
+    publish: bool = True,
 ) -> Any:  # PageAggregate
     """Fire OcrCompleted on a new PageAggregate and persist via LabelerPageStore.
 
     This is the new event-store write path replacing ``build_envelope``. Called
     from ``run_ocr`` when a ``LabelerPageStore`` is available.
+
+    With ``publish=False`` only the page aggregate is written, and the caller
+    must call ``_publish_ocr_result`` if it accepts the result.
 
     When ``project`` is supplied, the page is ALSO registered into the project's
     ``ProjectAggregate`` (index→page_id map) so a fresh process can resolve which
@@ -270,40 +324,15 @@ def _ingest_ocr_result(
     )
     store.save_page(agg)
 
-    # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-review-
-    # next.md "A per-page count journal": a fresh OCR ingest writes the
-    # page's new head content through ``ocr_completed``, not
-    # ``save_page_content_to_store`` — so it must append its own counts row
-    # here or a reload/rotate/auto-rotate run that resets a previously
-    # validated page's words leaves the journal reporting the pre-reload
-    # count. Counts from *this* page, whose words are unvalidated by
-    # construction (a fresh OCR result carries no ``"validated"`` labels).
-    append_word_review_counts_best_effort(page=page, store=store, content_hash=content_hash)
-
-    # Register into the project aggregate so the restart read path can resolve
-    # page_index → page_id. Best-effort: a project-write failure must not lose
-    # the (already-saved) page aggregate.
-    if project is not None:
-        try:
-            link_replacement(
-                store,
-                project_id=project.project_id,
-                new_aggregate=agg,
-                page_index=page_index,
-                boundary_op=boundary_op,
-            )
-            _register_page_in_project(
-                store=store,
-                project_id=project.project_id,
-                page_id=page_id,
-                page_index=page_index,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning(
-                "run_ocr: project-aggregate registration failed for page=%d: %s",
-                page_index,
-                exc,
-            )
+    if publish:
+        _publish_ocr_result(
+            aggregate=agg,
+            page=page,
+            page_index=page_index,
+            store=store,
+            project=project,
+            boundary_op=boundary_op,
+        )
 
     return agg
 
@@ -795,6 +824,7 @@ class LocalDoctrPageLoader:
         # After a successful write, the returned PageLoadOutcome carries
         # the ``page_id`` from the aggregate so callers can stamp it on
         # ``PageState.page_id`` for subsequent event-store mutations.
+        publish: Callable[[], None] | None = None
         if self.store is not None:
             try:
                 image_bytes = image_path.read_bytes()
@@ -805,6 +835,7 @@ class LocalDoctrPageLoader:
                     store=self.store,
                     project=self.project,
                     image_is_edited=image_is_edited,
+                    publish=False,
                     exchange_identity=ocr_exchange_identity(
                         engine="local_doctr",
                         detection_key=self.detection_key,
@@ -820,6 +851,14 @@ class LocalDoctrPageLoader:
                 # the typed Page class — this is a dynamic sidecar attr, not a
                 # part of the Page API.
                 object.__setattr__(page_obj, "_labeler_page_id", agg.record.page_id)
+                publish = partial(
+                    _publish_ocr_result,
+                    aggregate=agg,
+                    page=page_obj,
+                    page_index=page_index,
+                    store=self.store,
+                    project=self.project,
+                )
                 logger.debug(
                     "run_ocr: wrote OCR result to event store page_id=%s page=%d",
                     agg.record.page_id,
@@ -836,6 +875,7 @@ class LocalDoctrPageLoader:
             page_index=page_index,
             source=PageSource.OCR,
             payload=page_obj,
+            publish=publish,
         )
 
     # ── auto-cache-write helper ──────────────────────────────────────

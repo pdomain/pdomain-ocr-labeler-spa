@@ -127,6 +127,8 @@ class PageState:
     page_record: PageLoadOutcome | None = field(default=None)
     generation: int = 0
     last_saved_generation: int = 0
+    ocr_generation: int = 0
+    """``generation`` as the last committed OCR left it; a later value means edited."""
     page_id: UUID | None = field(default=None)
     """page_id of PageAggregate in LabelerPageStore. Set after OCR/load."""
     logical_page_id: UUID | None = field(default=None)

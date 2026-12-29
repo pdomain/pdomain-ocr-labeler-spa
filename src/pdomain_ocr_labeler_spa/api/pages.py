@@ -822,7 +822,11 @@ def _prefetch_adjacent_pages(
 def _prefetch_with_publication(
     state: ProjectState, runner: JobRunner, loader: PageLoader, page_index: int, *, expected_project: Project
 ) -> None:
-    from ..core.jobs.handlers.reload_ocr import _finalize_reocr_outcome, _prior_confirmed_page_kind
+    from ..core.jobs.handlers.reload_ocr import (
+        _finalize_reocr_outcome,
+        _prior_confirmed_page_kind,
+        _slot_is_empty,
+    )
 
     broker = job_change_broker(runner)
     if broker is None:
@@ -837,11 +841,8 @@ def _prefetch_with_publication(
             outcome = loader.load_labeled(page_index) or loader.load_cached(page_index)
             if outcome is None:
                 outcome = loader.run_ocr(page_index)
-        with broker.lock, state.mutation_lock, state.get_page_lock(page_index):
+        with broker.lock, state.get_page_lock(page_index), state.mutation_lock:
             if state.loaded_project is not expected_project:
-                return
-            existing = state.get_page_state(page_index)
-            if existing is not None and existing.page_record is not None:
                 return
             store = runner.context.get("page_store")
             _finalize_reocr_outcome(
@@ -853,6 +854,7 @@ def _prefetch_with_publication(
                 expected_project_id=expected_project.project_id,
                 change_broker=broker,
                 hydrate_sidecars=True,
+                commit_if=_slot_is_empty,
             )
     finally:
         if lease is not None:

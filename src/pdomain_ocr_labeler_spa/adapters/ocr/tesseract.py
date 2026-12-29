@@ -8,6 +8,7 @@ import shutil
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,7 +24,7 @@ from PIL import Image
 from ...core.exchange_models import image_encoding_of, ocr_exchange_identity
 from ...core.page_state import PageImageNotFoundError, PageLoadOutcome, PageSource
 from .base import OCRProvenance
-from .local_doctr import LocalDoctrPageLoader, _ingest_ocr_result
+from .local_doctr import LocalDoctrPageLoader, _ingest_ocr_result, _publish_ocr_result
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -307,6 +308,7 @@ class TesseractPageLoader:
             cancelled=self.cancelled,
         )
         page.page_kind = page_kind
+        publish: Callable[[], None] | None = None
         with self.commit_guard() if self.commit_guard is not None else nullcontext():
             if self.cancelled is not None and self.cancelled():
                 raise OCRCancelledError("Tesseract OCR cancelled")
@@ -321,6 +323,7 @@ class TesseractPageLoader:
                     project=self.project,
                     image_is_edited=edited_image_bytes is not None,
                     tool="tesseract",
+                    publish=False,
                     exchange_identity=ocr_exchange_identity(
                         engine="tesseract",
                         detection_key="psm3",
@@ -332,7 +335,15 @@ class TesseractPageLoader:
                     ),
                 )
                 object.__setattr__(page, "_labeler_page_id", aggregate.record.page_id)
-        return PageLoadOutcome(page_index=page_index, source=PageSource.OCR, payload=page)
+                publish = partial(
+                    _publish_ocr_result,
+                    aggregate=aggregate,
+                    page=page,
+                    page_index=page_index,
+                    store=self.store,
+                    project=self.project,
+                )
+        return PageLoadOutcome(page_index=page_index, source=PageSource.OCR, payload=page, publish=publish)
 
 
 @dataclass

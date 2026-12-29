@@ -88,6 +88,8 @@ from ...project_state import PageState, ProjectState
 from ..publication import job_change_broker
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...automation.events import AutomationBroker
     from ...persistence.page_store import LabelerPageStore
     from ..runner import Job, JobRunner
@@ -272,7 +274,13 @@ def _apply_reocr_outcome(
         # page dirty so subsequent ``POST .../save`` or ``save_project``
         # passes pick it up.
         existing.generation += 1
+        existing.ocr_generation = existing.generation
         project_state._generation += 1
+
+
+def _slot_is_empty(pstate: PageState | None) -> bool:
+    """Commit rule for OCR that only fills a page nobody has loaded yet."""
+    return pstate is None or pstate.page_record is None
 
 
 def _finalize_reocr_outcome(
@@ -285,17 +293,24 @@ def _finalize_reocr_outcome(
     expected_project_id: str,
     change_broker: AutomationBroker | None = None,
     hydrate_sidecars: bool = False,
-) -> None:
+    commit_if: Callable[[PageState | None], bool] | None = None,
+) -> bool:
+    """Commit ``outcome`` as the page, unless ``commit_if`` rejects the slot.
+
+    Returns ``False`` when the outcome was discarded. A discarded outcome
+    changes neither the in-memory page nor the project index.
+    """
     with change_broker.lock if change_broker is not None else nullcontext():
         before = project_state.get_page_state(page_index)
         generation = before.generation if before is not None else None
-        _finalize_reocr_outcome_locked(
+        committed = _finalize_reocr_outcome_locked(
             project_state,
             page_index,
             outcome,
             page_kind_sent=page_kind_sent,
             page_store=page_store,
             expected_project_id=expected_project_id,
+            commit_if=commit_if,
         )
         after = project_state.get_page_state(page_index)
         if hydrate_sidecars and after is not None and after.generation != generation:
@@ -309,6 +324,7 @@ def _finalize_reocr_outcome(
                 page_index=page_index,
                 generation=after.generation,
             )
+    return committed
 
 
 def _finalize_reocr_outcome_locked(
@@ -319,7 +335,8 @@ def _finalize_reocr_outcome_locked(
     page_kind_sent: PageKind | None,
     page_store: Any | None,
     expected_project_id: str,
-) -> None:
+    commit_if: Callable[[PageState | None], bool] | None,
+) -> bool:
     """Recheck the confirmed kind for a race, then swap in the OCR outcome.
 
     Fixes the re-OCR race in pdomain-ocr-synth's docs/specs/2026-09-17-page-
@@ -364,9 +381,14 @@ def _finalize_reocr_outcome_locked(
             loaded.project_id if loaded is not None else None,
             page_index,
         )
-        return
+        return False
     page_lock = project_state.get_page_lock(page_index)
-    with page_lock:
+    with page_lock, project_state.mutation_lock:
+        if commit_if is not None and not commit_if(project_state.get_page_state(page_index)):
+            log.info("_finalize_reocr_outcome: page=%d changed while OCR ran; result discarded", page_index)
+            return False
+        if outcome.publish is not None:
+            outcome.publish()
         current_kind = _prior_confirmed_page_kind(project_state, page_index)
         if current_kind != page_kind_sent:
             fresh_payload = getattr(outcome, "payload", None)
@@ -396,6 +418,7 @@ def _finalize_reocr_outcome_locked(
                             exc,
                         )
         _apply_reocr_outcome(project_state, page_index, outcome)
+    return True
 
 
 async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:

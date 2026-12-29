@@ -37,12 +37,14 @@ from ....settings import Settings
 from ...models import JobResultFailure
 from ...notifications import NotificationKind, NotificationQueue
 from ...page_state import PageLoader, PageLoadOutcome, ensure_page_model
-from ...project_state import ProjectState
+from ...project_state import PageState, ProjectState
 from ..publication import job_change_broker
 from ._labeling_page_lease import leased_labeling_page
-from .reload_ocr import _finalize_reocr_outcome, _prior_confirmed_page_kind
+from .reload_ocr import _finalize_reocr_outcome, _prior_confirmed_page_kind, _slot_is_empty
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...models import Project
     from ...persistence.page_store import LabelerPageStore
     from ..runner import Job, JobRunner
@@ -155,6 +157,15 @@ def _run_leased_ocr_sync(
         return loader.run_ocr(page_idx, page_kind=page_kind)
 
 
+def _unedited_since(start_generation: int) -> Callable[[PageState | None], bool]:
+    """Commit rule for a forced re-OCR: never replace an edit made while it ran."""
+
+    def check(pstate: PageState | None) -> bool:
+        return pstate is None or pstate.generation in (start_generation, pstate.ocr_generation)
+
+    return check
+
+
 async def _ocr_single_page(
     *,
     runner: JobRunner,
@@ -180,6 +191,8 @@ async def _ocr_single_page(
             return "skipped"
 
     page_kind = _prior_confirmed_page_kind(project_state, page_idx)
+    before = project_state.get_page_state(page_idx)
+    commit_if = _unedited_since(0 if before is None else before.generation) if force else _slot_is_empty
     ocr_coro = asyncio.to_thread(
         _run_leased_ocr_sync,
         project_state=project_state,
@@ -196,7 +209,7 @@ async def _ocr_single_page(
         return "cancelled"
 
     _check_loaded_project_unchanged(project_state, expected_project)
-    _finalize_reocr_outcome(
+    committed = _finalize_reocr_outcome(
         project_state,
         page_idx,
         outcome,
@@ -204,9 +217,10 @@ async def _ocr_single_page(
         page_store=store,
         expected_project_id=expected_project.project_id,
         change_broker=job_change_broker(runner),
+        commit_if=commit_if,
     )
     _check_loaded_project_unchanged(project_state, expected_project)
-    return "ocr"
+    return "ocr" if committed else "skipped"
 
 
 async def _finalize_cancellation(

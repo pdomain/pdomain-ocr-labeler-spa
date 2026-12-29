@@ -84,7 +84,7 @@ Exception types:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -94,6 +94,8 @@ from .project_state import PageState, ProjectState
 from .review_counts import append_word_review_counts_best_effort
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pdomain_book_contracts.annotation import PageKind
 
     from .label_provenance import ReviewWrite
@@ -128,6 +130,13 @@ class PageLoadOutcome:
     page_index: int
     source: PageSource
     payload: object
+    publish: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    """Point the project index at a fresh OCR result.
+
+    ``run_ocr`` only writes the new page aggregate. Whoever accepts this
+    outcome as the in-memory page calls this; a discarded outcome never does,
+    so the index cannot name a page other than the one being edited.
+    """
 
 
 class PageIndexOutOfRangeError(IndexError):
@@ -284,6 +293,8 @@ def ensure_page_model(
         if existing is None:
             existing = PageState(page_index=page_index)
             state._page_states[page_index] = existing
+        if outcome.publish is not None:
+            outcome.publish()
         existing.page_record = outcome
         # Stamp page_id from OCR result if available (M9 event-store wiring).
         # The loader stamps _labeler_page_id on the Page object during run_ocr
