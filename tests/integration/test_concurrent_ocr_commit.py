@@ -8,9 +8,11 @@ that a reopened project never reads.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,21 +21,23 @@ import pytest
 from eventsourcing.application import AggregateNotFoundError
 from fastapi.testclient import TestClient
 
-from pdomain_ocr_labeler_spa.adapters.ocr import tesseract
+from pdomain_ocr_labeler_spa.adapters.ocr import local_doctr, tesseract
 from pdomain_ocr_labeler_spa.adapters.ocr.local_doctr import LocalDoctrPageLoader
+from pdomain_ocr_labeler_spa.api import review_provenance
 from pdomain_ocr_labeler_spa.api.pages import _prefetch_adjacent_pages
 from pdomain_ocr_labeler_spa.bootstrap import build_app
 from pdomain_ocr_labeler_spa.core.jobs.publication import job_change_broker
+from pdomain_ocr_labeler_spa.core.label_provenance import LabelProvenanceLog
 from pdomain_ocr_labeler_spa.core.ocr.predictor import PredictorCache
-from pdomain_ocr_labeler_spa.core.page_lineage import lineage_of
-from pdomain_ocr_labeler_spa.core.page_state import ensure_page_model
+from pdomain_ocr_labeler_spa.core.page_lineage import lineage_of, project_uuid_for
+from pdomain_ocr_labeler_spa.core.page_state import PagePublishError, ensure_page_model
+from pdomain_ocr_labeler_spa.core.persistence import atomic
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from tests.integration.test_ocr_all_job import _make_page, _make_settings, _setup_project, _wait_job
 from tests.integration.test_rotate_job import _make_png
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-    from pathlib import Path
+    from collections.abc import Callable, Iterator
 
 _PAGE = 1
 _TIMEOUT = 10.0
@@ -43,8 +47,8 @@ class _GatedDocTR:
     """Stand-in for the DocTR call that holds each run until it is released."""
 
     def __init__(self) -> None:
-        self.entered = [threading.Event() for _ in range(3)]
-        self.release = [threading.Event() for _ in range(3)]
+        self.entered = [threading.Event() for _ in range(6)]
+        self.release = [threading.Event() for _ in range(6)]
         self._lock = threading.Lock()
         self.calls = 0
 
@@ -183,6 +187,7 @@ class _Session:
     loader: LocalDoctrPageLoader
     doctr: _GatedDocTR
     settled: threading.Event
+    close: Callable[[], None]
 
     @property
     def image(self) -> Path:
@@ -226,13 +231,26 @@ def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Sessio
     doctr.release[0].set()
     settled = threading.Event()
 
-    with TestClient(app) as client:
+    client = TestClient(app)
+    _ = client.__enter__()
+    closed: list[bool] = []
+
+    def close() -> None:
+        if not closed:
+            closed.append(True)
+            client.__exit__(None, None, None)
+
+    try:
         assert client.post("/api/projects/load", json={"project_root": str(project_dir)}).status_code == 200
         loader = _wire(app, monkeypatch, doctr)
         assert ensure_page_model(app.state.project_state, _PAGE, loader=loader) is not None
         # The runner releases the page lease last, whatever the job's outcome.
         monkeypatch.setattr(app.state.job_runner, "_close_labeling_page_lease", lambda _id: settled.set())
-        yield _Session(client, app, project_dir, loader, doctr, settled)
+        yield _Session(client, app, project_dir, loader, doctr, settled, close)
+    finally:
+        for release in doctr.release:
+            release.set()
+        close()
 
 
 def _image_size(path: Path) -> tuple[int, int]:
@@ -376,3 +394,304 @@ def test_reload_ocr_publishes_the_new_page(
 
     assert _stored_word(session.project_dir, session.loader, raw_text=True)[0] == "ocr1-1"
     assert session.edit_save_and_reopen() == "ocr1-1"
+
+
+def _switch_project(session: _Session) -> Path:
+    other = session.project_dir.parent / "other"
+    other.mkdir()
+    for index in (1, 2):
+        (other / f"{index:03d}.png").write_bytes(_make_png(100, 200))
+    response = session.client.post("/api/projects/load", json={"project_root": str(other)})
+    assert response.status_code == 200, response.text
+    return other
+
+
+def _human_edit(session: _Session, text: str = "human") -> None:
+    response = session.client.post(f"{_WORDS}/gt", json={"text": text})
+    assert response.status_code == 200, response.text
+
+
+def _undo(session: _Session) -> None:
+    response = session.client.post(f"/api/projects/ocrbook/pages/{_PAGE}/undo", json={})
+    assert response.status_code == 200, response.text
+
+
+def _job(session: _Session, job_id: str) -> dict[str, object]:
+    return session.client.get(f"/api/jobs/{job_id}").json()
+
+
+def _state(session: _Session) -> tuple[tuple[int, int], str, str]:
+    """Image size on disk and the stored word's OCR and ground-truth text."""
+    text = _stored_word(session.project_dir, session.loader, raw_text=True)[0]
+    truth = _stored_word(session.project_dir, session.loader)[0]
+    return _image_size(session.image), text, truth
+
+
+_UNROTATED = (100, 200)
+
+
+@pytest.mark.integration
+def test_project_switch_during_rotation_restores_the_image(session: _Session) -> None:
+    _human_edit(session)
+    job_id = _start(session, "rotate")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    _switch_project(session)
+    session.finish_job()
+
+    assert _job(session, job_id)["status"] == "error", _job(session, job_id)
+    assert _state(session) == (_UNROTATED, "ocr0-1", "human")
+
+
+@pytest.mark.integration
+def test_project_switch_stops_auto_rotate(session: _Session) -> None:
+    _human_edit(session)
+    context = session.app.state.job_runner.context
+    context["auto_rotate_ocr_fn"] = _always_sideways
+    context["auto_rotate_detect_fn"] = _always_sideways
+    job_id = session.submit("auto-rotate-all", {})
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    _switch_project(session)
+    session.doctr.release[2].set()
+    session.finish_job()
+
+    assert _job(session, job_id)["status"] == "error", _job(session, job_id)
+    assert session.doctr.calls == 2  # the second page was never started
+    assert _image_size(session.project_dir / "001.png") == _UNROTATED
+    assert _state(session) == (_UNROTATED, "ocr0-1", "human")
+
+
+@pytest.mark.integration
+def test_shutdown_during_rotation_restores_the_image(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _human_edit(session)
+    _start(session, "rotate")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    runner = session.app.state.job_runner
+    stop = runner.stop
+
+    async def stop_then_let_ocr_finish() -> None:
+        # ``stop`` cancels the job before it first yields, so the OCR thread
+        # is still running when the handler sees the cancellation.
+        asyncio.get_running_loop().call_soon(session.doctr.release[1].set)
+        await stop()
+
+    monkeypatch.setattr(runner, "stop", stop_then_let_ocr_finish)
+    session.close()
+
+    assert _state(session) == (_UNROTATED, "ocr0-1", "human")
+
+
+@pytest.mark.integration
+def test_failed_history_link_keeps_old_labels_reachable(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _human_edit(session)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("crash")
+
+    for name in ("mark_superseded", "link_replacement"):
+        monkeypatch.setattr(local_doctr, name, fail, raising=False)
+    _start(session, "reload-ocr")
+    session.finish_job()
+    assert _state(session)[1:] == ("ocr1-1", "")
+
+    _undo(session)
+    assert _state(session)[1:] == ("ocr0-1", "human")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["reload-ocr", "rotate", "ocr-all", "auto-rotate-all"])
+def test_failed_page_save_is_reported(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    _human_edit(session)
+    store = session.app.state.job_runner.context["page_store"]
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "save_page", _fail_index_write)
+        job_id = _start(session, action)
+        assert session.doctr.entered[1].wait(_TIMEOUT)
+        session.finish_job()
+
+    job = _job(session, job_id)
+    assert "project index" in f"{job.get('error_message')} {job.get('result')}", job
+    assert _state(session) == (_UNROTATED, "ocr0-1", "human")
+
+
+@pytest.mark.integration
+def test_first_ocr_save_failure_raises(session: _Session, monkeypatch: pytest.MonkeyPatch) -> None:
+    session.doctr.release[1].set()
+    state = session.app.state.project_state
+    store = session.app.state.job_runner.context["page_store"]
+    monkeypatch.setattr(store, "save_page", _fail_index_write)
+
+    with pytest.raises(PagePublishError):
+        _ = ensure_page_model(state, 0, loader=session.loader)
+
+    assert state.get_page_state(0) is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [
+        (f"{_WORDS}/gt", {"text": "lost"}),
+        (f"/api/projects/ocrbook/pages/{_PAGE}/save", {}),
+        (f"/api/projects/ocrbook/pages/{_PAGE}/rematch-gt", {}),
+    ],
+)
+def test_page_without_a_stored_id_refuses_writes(
+    session: _Session, url: str, body: dict[str, object]
+) -> None:
+    session.app.state.project_state.get_page_state(_PAGE).page_id = None
+
+    response = session.client.post(url, json=body)
+
+    assert response.status_code == 503, response.text
+
+
+def _disk_full_on_image_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = Path.write_bytes
+
+    def truncate_then_fail(path: Path, data: bytes) -> int:
+        if path.suffix != ".png":
+            return real(path, data)
+        _ = real(path, b"")
+        raise OSError(28, "No space left on device")
+
+    def no_space(*_args: object, **_kwargs: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", truncate_then_fail)
+    monkeypatch.setattr(atomic.os, "fdopen", no_space)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["rotate", "auto-rotate-all"])
+@pytest.mark.parametrize("failing", ["first write", "restore"])
+def test_full_disk_never_leaves_a_truncated_scan(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, action: str, failing: str
+) -> None:
+    store = session.app.state.job_runner.context["page_store"]
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "save_project", _fail_index_write)
+        if failing == "first write":
+            _disk_full_on_image_writes(broken)
+        _ = _start(session, action)
+        if failing == "restore":
+            assert session.doctr.entered[1].wait(_TIMEOUT)
+            _disk_full_on_image_writes(broken)
+        session.finish_job()
+
+    assert session.image.stat().st_size > 0
+    assert _image_size(session.image) == ((200, 100) if failing == "restore" else _UNROTATED)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("publish_fails", [False, True])
+def test_undo_during_a_rotation_wins(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, publish_fails: bool
+) -> None:
+    _human_edit(session)
+    session.doctr.release[1].set()
+    _ = _start(session, "rotate")
+    assert session.settled.wait(_TIMEOUT)
+    session.settled.clear()
+    _ = _start(session, "rotate")
+    assert session.doctr.entered[2].wait(_TIMEOUT)
+    _undo(session)
+    after_undo = _state(session)
+    with monkeypatch.context() as broken:
+        if publish_fails:
+            broken.setattr(
+                session.app.state.job_runner.context["page_store"], "save_project", _fail_index_write
+            )
+        session.doctr.release[2].set()
+        assert session.settled.wait(_TIMEOUT)
+
+    assert _state(session) == after_undo
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["reload-ocr", "rotate", "auto-rotate-all"])
+def test_edit_during_reocr_keeps_the_edited_page(session: _Session, action: str) -> None:
+    job_id = _start(session, action)
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    _human_edit(session, "during")
+    session.finish_job()
+
+    assert _state(session) == (_UNROTATED, "ocr0-1", "during")
+    job = _job(session, job_id)
+    assert job["status"] == "complete", job
+    assert job["result"]["kept_edited_indices"] == [_PAGE]
+
+
+@pytest.mark.integration
+def test_selecting_a_word_does_not_count_as_an_edit(session: _Session) -> None:
+    _ = _start(session, "reload-ocr")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    response = session.client.post(
+        f"/api/projects/ocrbook/pages/{_PAGE}/selection",
+        json={"mode": "replace", "selection": {"words": [[0, 0]]}},
+    )
+    assert response.status_code == 200, response.text
+    session.finish_job()
+
+    assert _state(session)[1] == "ocr1-1"
+
+
+@pytest.mark.integration
+def test_load_job_started_before_a_project_reload_is_discarded(session: _Session) -> None:
+    state = session.app.state.project_state
+    store = session.app.state.job_runner.context["page_store"]
+    url = f"/api/projects/ocrbook/pages/{_PAGE}"
+    state._page_states.clear()
+    proj_uuid = project_uuid_for("ocrbook")
+    project_record = store.get_project(proj_uuid)
+    project_record.reorder_pages([])
+    store.save_project(project_record)
+
+    job_id = session.client.get(url).json()["page_load_job_id"]
+    assert job_id
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    prefetch = threading.Thread(
+        target=_prefetch_adjacent_pages,
+        args=(state, session.app.state.job_runner, session.app.state.settings, 0),
+    )
+    prefetch.start()
+    assert session.doctr.entered[2].wait(_TIMEOUT)
+    session.doctr.release[2].set()
+    prefetch.join(_TIMEOUT)
+    _human_edit(session)
+    response = session.client.post("/api/projects/load", json={"project_root": str(session.project_dir)})
+    assert response.status_code == 200, response.text
+    session.finish_job()
+
+    assert _state(session)[1:] == ("ocr2-1", "human")
+
+
+@pytest.mark.integration
+def test_refused_write_does_not_hide_an_edit_from_forced_ocr_all(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job_id = _start(session, "ocr-all")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    _human_edit(session)
+    log = LabelProvenanceLog(session.project_dir)
+    log.seal_eval((log.page_state(_PAGE),), "validation", actor="human")
+    # The route's early guard refuses a page that is already sealed. Skip it, as
+    # if the seal landed between the guard and the save: the route edits, the
+    # store refuses, and the route restores the page and sets ``generation`` back.
+    with monkeypatch.context() as late_seal:
+        late_seal.setattr(review_provenance, "admit_review_write", lambda **_: None)
+        refused = session.client.post(
+            f"{_WORDS}/gt",
+            json={"text": "model"},
+            headers={"x-label-actor": "llm", "x-provenance-tier": "llm_silver"},
+        )
+    assert refused.status_code == 409, refused.text
+    session.finish_job()
+
+    assert _state(session)[1:] == ("ocr0-1", "human")
+    assert _job(session, job_id)["result"]["kept_edited_indices"] == [_PAGE]

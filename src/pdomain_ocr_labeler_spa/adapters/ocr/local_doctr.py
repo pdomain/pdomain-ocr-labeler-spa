@@ -31,7 +31,8 @@ import json
 import logging
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
@@ -49,7 +50,7 @@ from ...core.exchange_models import (
 from ...core.labeler_sidecars import LegacyTypographyPayloadError
 from ...core.models import Project
 from ...core.ocr.predictor import PredictorCache
-from ...core.page_lineage import link_replacement, slot_page_id
+from ...core.page_lineage import link_previous, mark_superseded, slot_page_id
 from ...core.page_state import (
     PageImageNotFoundError,
     PageLoadOutcome,
@@ -153,6 +154,18 @@ def _register_page_in_project(
     store.save_project(proj_agg)
 
 
+@contextmanager
+def _saving_page(page_index: int) -> Iterator[None]:
+    """A page that cannot be stored is a failed OCR, not a result to keep."""
+    try:
+        yield
+    except Exception as exc:
+        raise PagePublishError(
+            f"could not save the OCR result for page {page_index + 1}; "
+            "the project index still names the previous page"
+        ) from exc
+
+
 def _publish_ocr_result(
     *,
     aggregate: Any,  # PageAggregate
@@ -164,9 +177,9 @@ def _publish_ocr_result(
 ) -> None:
     """Make a saved OCR aggregate the project's page at ``page_index``.
 
-    Raises ``PagePublishError`` when the project index cannot be written; the
-    index then still names the previous page. Lineage and the review-count
-    journal are written after the index and are best-effort.
+    Raises ``PagePublishError`` when the back link or the project index cannot
+    be written; the index then still names the previous page. The forward link
+    and the review-count journal come after the index and are best-effort.
     """
     content_hash = aggregate.record.provenance.nodes[aggregate.record.provenance.head_id].blob_refs[0]
     page_id = aggregate.record.page_id
@@ -177,6 +190,7 @@ def _publish_ocr_result(
     if project is not None:
         try:
             previous_id = slot_page_id(store, project_id=project.project_id, page_index=page_index)
+            link_previous(store, previous_id=previous_id, new_aggregate=aggregate, boundary_op=boundary_op)
             _register_page_in_project(
                 store=store,
                 project_id=project.project_id,
@@ -189,7 +203,7 @@ def _publish_ocr_result(
                 "the previous page was kept"
             ) from exc
         try:
-            link_replacement(store, previous_id=previous_id, new_aggregate=aggregate, boundary_op=boundary_op)
+            mark_superseded(store, previous_id=previous_id, new_id=page_id)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("run_ocr: lineage link failed for page=%d: %s", page_index, exc)
 
@@ -271,11 +285,13 @@ def _ingest_ocr_result(
         page_id = uuid4()
 
     # Write image blob
-    image_hash = store.blobs.write(image_bytes)
+    with _saving_page(page_index):
+        image_hash = store.blobs.write(image_bytes)
 
     # Write Page JSON blob
     page_json_bytes = json.dumps(page.to_dict()).encode("utf-8")
-    content_hash = store.blobs.write(page_json_bytes)
+    with _saving_page(page_index):
+        content_hash = store.blobs.write(page_json_bytes)
 
     # Build a minimal provenance node. ``extra`` follows the same
     # open-ended-marker convention ``core/page_history.py`` uses
@@ -325,7 +341,8 @@ def _ingest_ocr_result(
         provenance_node=prov_node,
         blob_refs=[content_hash, image_hash],
     )
-    store.save_page(agg)
+    with _saving_page(page_index):
+        store.save_page(agg)
 
     if publish:
         _publish_ocr_result(
@@ -822,57 +839,50 @@ class LocalDoctrPageLoader:
         page_obj.page_kind = page_kind
 
         # Event-store write: persist OCR result as OcrCompleted event.
-        # Best-effort: a write failure must not turn a successful OCR
-        # result into a 5xx — the in-memory outcome is still returned.
+        # A write failure raises: a page with no stored id looks loaded but
+        # loses every later edit on restart.
         # After a successful write, the returned PageLoadOutcome carries
         # the ``page_id`` from the aggregate so callers can stamp it on
         # ``PageState.page_id`` for subsequent event-store mutations.
         publish: Callable[[], None] | None = None
         if self.store is not None:
-            try:
-                image_bytes = image_path.read_bytes()
-                agg = _ingest_ocr_result(
-                    page=page_obj,
-                    image_bytes=image_bytes,
-                    page_index=page_index,
-                    store=self.store,
-                    project=self.project,
-                    image_is_edited=image_is_edited,
-                    publish=False,
-                    exchange_identity=ocr_exchange_identity(
-                        engine="local_doctr",
-                        detection_key=self.detection_key,
-                        recognition_key=self.recognition_key,
-                        hf_revision=self.hf_revision,
-                        image_width=page_obj.width,
-                        image_height=page_obj.height,
-                    ),
-                )
-                # Stamp the page_id from the aggregate onto the page object
-                # so callers can transfer it to PageState.page_id.
-                # Use setattr to avoid basedpyright reportAttributeAccessIssue on
-                # the typed Page class — this is a dynamic sidecar attr, not a
-                # part of the Page API.
-                object.__setattr__(page_obj, "_labeler_page_id", agg.record.page_id)
-                publish = partial(
-                    _publish_ocr_result,
-                    aggregate=agg,
-                    page=page_obj,
-                    page_index=page_index,
-                    store=self.store,
-                    project=self.project,
-                )
-                logger.debug(
-                    "run_ocr: wrote OCR result to event store page_id=%s page=%d",
-                    agg.record.page_id,
-                    page_index,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "run_ocr: event-store write failed for page=%d: %s — returning in-memory result",
-                    page_index,
-                    exc,
-                )
+            image_bytes = image_path.read_bytes()
+            agg = _ingest_ocr_result(
+                page=page_obj,
+                image_bytes=image_bytes,
+                page_index=page_index,
+                store=self.store,
+                project=self.project,
+                image_is_edited=image_is_edited,
+                publish=False,
+                exchange_identity=ocr_exchange_identity(
+                    engine="local_doctr",
+                    detection_key=self.detection_key,
+                    recognition_key=self.recognition_key,
+                    hf_revision=self.hf_revision,
+                    image_width=page_obj.width,
+                    image_height=page_obj.height,
+                ),
+            )
+            # Stamp the page_id from the aggregate onto the page object
+            # so callers can transfer it to PageState.page_id.
+            # Use setattr to avoid basedpyright reportAttributeAccessIssue on
+            # the typed Page class — this is a dynamic sidecar attr, not a
+            # part of the Page API.
+            object.__setattr__(page_obj, "_labeler_page_id", agg.record.page_id)
+            publish = partial(
+                _publish_ocr_result,
+                aggregate=agg,
+                page=page_obj,
+                page_index=page_index,
+                store=self.store,
+                project=self.project,
+            )
+            logger.debug(
+                "run_ocr: wrote OCR result to event store page_id=%s page=%d",
+                agg.record.page_id,
+                page_index,
+            )
 
         return PageLoadOutcome(
             page_index=page_index,

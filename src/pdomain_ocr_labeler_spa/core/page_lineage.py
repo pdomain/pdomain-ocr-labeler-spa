@@ -150,7 +150,7 @@ def slot_page_id(store: LabelerPageStore, *, project_id: str, page_index: int) -
     return page_ids[page_index]
 
 
-def link_replacement(
+def link_previous(
     store: LabelerPageStore,
     *,
     previous_id: uuid.UUID | None,
@@ -158,36 +158,51 @@ def link_replacement(
     boundary_op: BoundaryOp,
     now: datetime | None = None,
 ) -> None:
-    """Link *new_aggregate* to the page aggregate it replaced in its slot.
+    """Save on *new_aggregate* which page aggregate it is about to replace.
 
-    A first OCR, a NIL gap, or a slot that already pointed at this aggregate
-    writes nothing. Replacing the old aggregate's namespace re-stamps
-    ``superseded_by`` onto the newest successor and keeps that aggregate's
-    own ``previous_page_id``.
+    Call before the project index names *new_aggregate*, so the old page is
+    never left without a way back to it. A first OCR, a NIL gap, a missing
+    previous aggregate, or a slot already pointing here writes nothing.
     """
-    new_id = new_aggregate.record.page_id
-    if previous_id is None or previous_id in (NIL_PAGE_ID, new_id):
+    from eventsourcing.application import AggregateNotFoundError
+
+    if previous_id is None or previous_id in (NIL_PAGE_ID, new_aggregate.record.page_id):
+        return
+    try:
+        _ = store.get_page(previous_id)
+    except AggregateNotFoundError:
         return
     moment = (now if now is not None else datetime.now(UTC)).isoformat()
+    new_aggregate.set_extension(
+        LINEAGE_NAMESPACE,
+        PageLineage(previous_page_id=str(previous_id), boundary_op=boundary_op, linked_at=moment),
+    )
+    store.save_page(new_aggregate)
+
+
+def mark_superseded(
+    store: LabelerPageStore,
+    *,
+    previous_id: uuid.UUID | None,
+    new_id: uuid.UUID,
+    now: datetime | None = None,
+) -> None:
+    """Point the replaced aggregate forward to *new_id*, keeping its own back link."""
+    from eventsourcing.application import AggregateNotFoundError
+
+    if previous_id is None or previous_id in (NIL_PAGE_ID, new_id):
+        return
     try:
         previous = store.get_page(previous_id)
-    except Exception:
+    except AggregateNotFoundError:
         return
+    moment = (now if now is not None else datetime.now(UTC)).isoformat()
     previous_lineage = lineage_of(previous) or PageLineage()
     previous.set_extension(
         LINEAGE_NAMESPACE,
         previous_lineage.model_copy(update={"superseded_by": str(new_id), "linked_at": moment}),
     )
     store.save_page(previous)
-    new_aggregate.set_extension(
-        LINEAGE_NAMESPACE,
-        PageLineage(
-            previous_page_id=str(previous_id),
-            boundary_op=boundary_op,
-            linked_at=moment,
-        ),
-    )
-    store.save_page(new_aggregate)
 
 
 def retag_boundary_op(aggregate: PageAggregate, boundary_op: BoundaryOp) -> bool:

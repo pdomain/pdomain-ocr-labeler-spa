@@ -116,7 +116,7 @@ from .dependencies import (
     get_settings,
 )
 from .middleware.error_handler import ApiError
-from .pages import PagePayload
+from .pages import PagePayload, _refuse_unstored_page
 from .refine import RefineJobResponse
 from .review_provenance import guard_review_write
 from .words import (
@@ -641,8 +641,9 @@ def _persist_content_best_effort(
     content edits (copy-gt / validate / set-gt / layout). No-op when there is
     no store, no ``page_id``, or the page can't serialise.
     """
-    if store is None or getattr(pstate, "page_id", None) is None:
+    if store is None:
         return
+    _refuse_unstored_page(pstate, store)
     if not callable(getattr(page, "to_dict", None)):
         return
     try:
@@ -1296,6 +1297,7 @@ def copy_gt_batch(
     if pstate is None or page is None:
         return _page_not_loaded(page_index)
 
+    _refuse_unstored_page(pstate, store)
     page_lock = project_state.get_page_lock(page_index)
     with page_lock:
         targets = _collect_copy_gt_targets(page, body)

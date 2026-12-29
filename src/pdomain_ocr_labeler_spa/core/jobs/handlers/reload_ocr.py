@@ -86,6 +86,7 @@ from ...notifications import NotificationKind, NotificationQueue
 from ...page_state import PageLoader, PageLoadOutcome, PagePublishError, save_page_content_to_store
 from ...project_state import PageState, ProjectState
 from ..publication import job_change_broker
+from ._ocr_commit import snapshot_page
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -274,13 +275,8 @@ def _apply_reocr_outcome(
         # page dirty so subsequent ``POST .../save`` or ``save_project``
         # passes pick it up.
         existing.generation += 1
-        existing.ocr_generation = existing.generation
+        existing.ocr_revision = existing.revision
         project_state._generation += 1
-
-
-def _slot_is_empty(pstate: PageState | None) -> bool:
-    """Commit rule for OCR that only fills a page nobody has loaded yet."""
-    return pstate is None or pstate.page_record is None
 
 
 def _finalize_reocr_outcome(
@@ -485,6 +481,10 @@ async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:
     # "Re-OCR and rotation keep the confirmed kind" — read before the fresh
     # Page replaces this one.
     page_kind = _prior_confirmed_page_kind(project_state, page_index)
+    project = project_state.loaded_project
+    if project is None or project.project_id != project_id:
+        raise RuntimeError("reload_ocr: project changed since job was queued")
+    start = snapshot_page(project_state, project, page_index, runner.context.get("page_store"))
 
     timeout_s = settings.ocr_timeout_s
     try:
@@ -527,7 +527,7 @@ async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:
     await runner.update_progress(job.job_id, current=current, total=_PROGRESS_TOTAL, message=message)
 
     try:
-        _finalize_reocr_outcome(
+        committed = _finalize_reocr_outcome(
             project_state,
             page_index,
             outcome,
@@ -535,10 +535,26 @@ async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:
             page_store=runner.context.get("page_store"),
             expected_project_id=project_id,
             change_broker=job_change_broker(runner),
+            commit_if=start.still_unedited,
         )
     except PagePublishError as exc:
         notification_queue.queue(NotificationKind.NEGATIVE, f"OCR failed: {exc}")
         raise
+    if not committed:
+        if not start.project_is_loaded():
+            message = f"OCR of page {page_index + 1} was discarded: the project changed"
+            notification_queue.queue(NotificationKind.NEGATIVE, message)
+            raise RuntimeError(message)
+        job.result["kept_edited_pages"] = 1
+        job.result["kept_edited_indices"] = [page_index]
+        notification_queue.queue(
+            NotificationKind.WARNING,
+            f"Page {page_index + 1} was edited while OCR ran; the edited page was kept",
+        )
+        await runner.update_progress(
+            job.job_id, current=_PROGRESS_TOTAL, total=_PROGRESS_TOTAL, message="Edited page kept"
+        )
+        return
 
     # Stage 4 — 1.0 / "Done".
     current, message = _PROGRESS_STAGES[3]

@@ -41,6 +41,7 @@ from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from pdomain_ocr_labeler_spa.core.project_state import PageState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.stored_page_id import give_stored_page_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -122,12 +123,13 @@ def projects_root(tmp_path: Path) -> Path:
 
 
 def _seed_stub_page_state(client: TestClient, *, page: _StubPage) -> PageState:
-    """Inject a populated in-session ``PageState`` (no durable store)."""
+    """Inject a populated in-session ``PageState`` (a stored id, no stored content)."""
     project_state = client.app.state.project_state  # type: ignore[attr-defined]
     outcome = PageLoadOutcome(page_index=0, source=PageSource.OCR, payload=page)
     pstate = PageState(page_index=0, page_record=outcome)
     pstate.generation = 1
     pstate.last_saved_generation = 0
+    give_stored_page_id(client.app.state.page_store, pstate)  # type: ignore[attr-defined]  # Starlette state is untyped
     project_state._page_states[0] = pstate
     return pstate
 

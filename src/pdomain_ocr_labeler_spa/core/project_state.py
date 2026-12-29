@@ -73,7 +73,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 from uuid import UUID
 
 from .models import Project, Selection
@@ -127,8 +127,10 @@ class PageState:
     page_record: PageLoadOutcome | None = field(default=None)
     generation: int = 0
     last_saved_generation: int = 0
-    ocr_generation: int = 0
-    """``generation`` as the last committed OCR left it; a later value means edited."""
+    revision: int = 0
+    """Grows on every assignment to ``generation``, even one that sets it back."""
+    ocr_revision: int = 0
+    """``revision`` as the last committed OCR left it; a later value means edited."""
     page_id: UUID | None = field(default=None)
     """page_id of PageAggregate in LabelerPageStore. Set after OCR/load."""
     logical_page_id: UUID | None = field(default=None)
@@ -196,6 +198,20 @@ class PageState:
     image_drift_digest: str | None = field(default=None)
     image_drift_size: int | None = field(default=None)
     image_drift_mtime_ns: int | None = field(default=None)
+
+    @override
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        if name == "generation":
+            super().__setattr__("revision", self.__dict__.get("revision", 0) + 1)
+
+    def bump_generation_nothing_to_lose(self) -> None:
+        """Bump ``generation`` for a change a re-OCR would not discard.
+
+        Selection is per-session UI state, and a confirmed page kind is copied
+        onto the fresh page.
+        """
+        self.__dict__["generation"] = self.generation + 1
 
 
 class ProjectState:

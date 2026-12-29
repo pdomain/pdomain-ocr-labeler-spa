@@ -26,6 +26,7 @@ from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from pdomain_ocr_labeler_spa.core.project_state import PageState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.stored_page_id import give_stored_page_id
 
 # ── Page builder helpers (S4.1 mutation test) ────────────────────────────────
 
@@ -484,6 +485,7 @@ def _seed_page_state(client: TestClient, *, page_index: int, page: _StubPage) ->
     pstate = PageState(page_index=page_index, page_record=outcome)
     pstate.generation = 1
     pstate.last_saved_generation = 0
+    give_stored_page_id(client.app.state.page_store, pstate)  # type: ignore[attr-defined]  # Starlette state is untyped
     project_state._page_states[page_index] = pstate
     return pstate
 

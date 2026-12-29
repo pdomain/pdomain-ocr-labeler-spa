@@ -23,7 +23,7 @@ The handler:
    predictor cache (or from ``runner.context["auto_rotate_detect_fn"]`` in
    tests — same injection pattern as ``page_loader``).
 3. For pages where chosen != 0 and confidence ≥ threshold, applies the SAME
-   rotation path as ``handle_rotate_page`` (reuses ``_rotate_png_on_disk``,
+   rotation path as ``handle_rotate_page`` (reuses ``rotate_and_commit``,
    ``_finalize_reocr_outcome``, ``_get_page_loader`` — DRY).
 4. Honors ``overwrite_manual``: skips pages whose aggregate
    ``rotation_source == "manual"`` unless set.
@@ -45,20 +45,23 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import cv2
 import numpy as np
 
-from ...page_lineage import retag_boundary_op
-from ..publication import job_change_broker
+from ._ocr_commit import rotate_and_commit, snapshot_page
 
 if TYPE_CHECKING:
     from ...models import JobResultFailure
+    from ...notifications import NotificationQueue
     from ..runner import Job, JobRunner
 
 log = logging.getLogger(__name__)
+
+_PROJECT_CHANGED = "the project changed; auto-rotate stopped"
 
 _CONFIDENCE_THRESHOLD = 0.6
 
@@ -127,14 +130,31 @@ def _build_ocr_fn(runner: JobRunner, project_state: Any, settings: Any) -> Calla
     )
 
 
+def _record_failure(job: Job, failures: list[JobResultFailure], page_index: int, error: str) -> None:
+    failures.append({"page_index": page_index, "error": error})
+    job.result["failures"] = list(failures)
+    job.result["failed_pages"] = len(failures)
+
+
+def _stop_for_project_change(
+    job: Job, failures: list[JobResultFailure], page_index: int, notifications: NotificationQueue
+) -> NoReturn:
+    """Report the page the run could not finish, then end the job as failed."""
+    from ...notifications import NotificationKind
+
+    _record_failure(job, failures, page_index, _PROJECT_CHANGED)
+    notifications.queue(NotificationKind.NEGATIVE, _PROJECT_CHANGED)
+    raise RuntimeError(_PROJECT_CHANGED)
+
+
 async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
     """Auto-rotate all pages in a project — S8.3 real implementation."""
     from ....settings import Settings
     from ...notifications import NotificationKind, NotificationQueue
     from ...page_state import PagePublishError
     from ...project_state import ProjectState
-    from ..handlers.reload_ocr import _finalize_reocr_outcome, _get_page_loader, _prior_confirmed_page_kind
-    from ..handlers.rotate import _rotate_png_on_disk, _within
+    from ..handlers.reload_ocr import _get_page_loader, _prior_confirmed_page_kind
+    from ..handlers.rotate import _rotated_png, _within
 
     payload: dict[str, Any] = job.payload
     project_id: str = str(payload.get("project_id", ""))
@@ -188,6 +208,7 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
     rotated_pages: list[int] = []
     skipped_pages: list[int] = []
     failures: list[JobResultFailure] = []
+    kept_edited: list[int] = []
 
     for page_idx in range(page_count):
         # Cooperative cancel check — shared helper, see JobRunner.is_cancelled.
@@ -210,6 +231,9 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
                 ),
             )
             return
+
+        if project_state.loaded_project is not project:
+            _stop_for_project_change(job, failures, page_idx, notification_queue)
 
         src_path = Path(project.image_paths[page_idx]).resolve()
 
@@ -294,60 +318,32 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
         if chosen != 0:
             # Apply rotation: rotate on disk, re-OCR, persist metadata.
             log.debug("auto_rotate_all: rotating page=%d by %d°", page_idx, chosen)
-            original_image: bytes | None = None
             try:
-                original_image = src_path.read_bytes()
-                await asyncio.to_thread(_rotate_png_on_disk, src_path, chosen)
-
-                # pdomain-ocr-synth's docs/specs/2026-09-17-page-kind-review-
-                # design.md "Re-OCR and rotation keep the confirmed kind" —
-                # read before the fresh Page from run_ocr replaces this one.
-                page_kind = _prior_confirmed_page_kind(project_state, page_idx)
-                outcome = await asyncio.to_thread(loader.run_ocr, page_idx, page_kind=page_kind)
-                # Recheck the confirmed kind under this page's lock first — a
-                # confirm can have landed on the OLD page while OCR ran with
-                # no lock held; see ``_finalize_reocr_outcome``.
-                _finalize_reocr_outcome(
-                    project_state,
-                    page_idx,
-                    outcome,
-                    page_kind_sent=page_kind,
-                    page_store=store,
-                    expected_project_id=project_id,
-                    change_broker=job_change_broker(runner),
+                # The kind is read before the fresh Page replaces this one
+                # ("Re-OCR and rotation keep the confirmed kind").
+                result = await rotate_and_commit(
+                    runner=runner,
+                    start=snapshot_page(project_state, project, page_idx, store),
+                    path=src_path,
+                    degrees=chosen,
+                    source="auto",
+                    encode=partial(_rotated_png, degrees=chosen, source=src_path),
+                    loader=loader,
+                    page_kind=partial(_prior_confirmed_page_kind, project_state, page_idx),
                 )
-                original_image = None  # committed: the rotated image stays
-
-                if store is not None:
-                    with project_state._lock:
-                        pstate = project_state._page_states.get(page_idx)
-                        page_id = pstate.page_id if pstate is not None else None
-                    if page_id is not None:
-                        try:
-                            agg = store.get_page(page_id)
-                            retag_boundary_op(agg, "rotate")
-                            agg.rotation_updated(degrees=chosen, source="auto")
-                            store.save_page(agg)
-                        except Exception as exc:  # pragma: no cover - defensive
-                            log.warning(
-                                "auto_rotate_all: failed to persist rotation metadata page_id=%s: %s",
-                                page_id,
-                                exc,
-                            )
-
-                rotated_pages.append(page_idx)
             except Exception as exc:
-                if original_image is not None:
-                    src_path.write_bytes(original_image)
-                log.warning(
-                    "auto_rotate_all: rotation failed for page=%d: %s",
-                    page_idx,
-                    exc,
-                )
+                log.warning("auto_rotate_all: rotation failed for page=%d: %s", page_idx, exc)
                 error = str(exc) if isinstance(exc, PagePublishError) else type(exc).__name__
-                failures.append({"page_index": page_idx, "error": error})
-                job.result["failures"] = list(failures)
-                job.result["failed_pages"] = len(failures)
+                _record_failure(job, failures, page_idx, error)
+            else:
+                if result == "project_changed":
+                    _stop_for_project_change(job, failures, page_idx, notification_queue)
+                if result == "edited":
+                    kept_edited.append(page_idx)
+                    job.result["kept_edited_pages"] = len(kept_edited)
+                    job.result["kept_edited_indices"] = list(kept_edited)
+                else:
+                    rotated_pages.append(page_idx)
         else:
             log.debug("auto_rotate_all: page=%d is already upright, skipping", page_idx)
 
@@ -358,6 +354,11 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
             message=f"Processed page {page_idx + 1}/{page_count}",
         )
 
+    if kept_edited:
+        notification_queue.queue(
+            NotificationKind.WARNING,
+            f"Auto-rotate kept {len(kept_edited)} page(s) edited while it ran",
+        )
     if failures:
         notification_queue.queue(
             NotificationKind.NEGATIVE,

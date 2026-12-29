@@ -90,11 +90,11 @@ from ...ocr.device_pref import resolve_ocr_device_override
 from ...page_state import PageLoadOutcome, PagePublishError
 from ...project_state import ProjectState
 from ..publication import job_change_broker
+from ._ocr_commit import snapshot_page
 from .reload_ocr import (
     _finalize_reocr_outcome,
     _get_page_loader,
     _prior_confirmed_page_kind,
-    _slot_is_empty,
 )
 
 if TYPE_CHECKING:
@@ -174,6 +174,10 @@ async def handle_load_page(runner: JobRunner, job: Job) -> None:
     # correct if a confirm ever races a first load the same way it can race
     # a reload.
     page_kind = _prior_confirmed_page_kind(project_state, page_index)
+    project = project_state.loaded_project
+    if project is None or project.project_id != project_id:
+        raise RuntimeError("load_page: project changed since job was queued")
+    start = snapshot_page(project_state, project, page_index, runner.context.get("page_store"))
 
     timeout_s = settings.ocr_timeout_s
     try:
@@ -220,7 +224,7 @@ async def handle_load_page(runner: JobRunner, job: Job) -> None:
             page_store=runner.context.get("page_store"),
             expected_project_id=project_id,
             change_broker=job_change_broker(runner),
-            commit_if=_slot_is_empty,
+            commit_if=start.still_unfilled,
         )
     except PagePublishError as exc:
         notification_queue.queue(NotificationKind.NEGATIVE, f"OCR failed: {exc}")

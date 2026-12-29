@@ -40,14 +40,13 @@ from ....settings import Settings
 from ...models import JobResultFailure
 from ...notifications import NotificationKind, NotificationQueue
 from ...page_state import PageLoader, PageLoadOutcome, PagePublishError, ensure_page_model
-from ...project_state import PageState, ProjectState
+from ...project_state import ProjectState
 from ..publication import job_change_broker
 from ._labeling_page_lease import leased_labeling_page
-from .reload_ocr import _finalize_reocr_outcome, _prior_confirmed_page_kind, _slot_is_empty
+from ._ocr_commit import snapshot_page
+from .reload_ocr import _finalize_reocr_outcome, _prior_confirmed_page_kind
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from ...models import Project
     from ...persistence.page_store import LabelerPageStore
     from ..runner import Job, JobRunner
@@ -163,25 +162,6 @@ def _run_leased_ocr_sync(
         return loader.run_ocr(page_idx, page_kind=page_kind)
 
 
-def _unedited_since_now(state: ProjectState, page_index: int) -> Callable[[PageState | None], bool]:
-    """Commit rule for a forced re-OCR: never replace an edit made while it ran.
-
-    The page must still be the same ``PageState`` object, because a reload
-    replaces it with one whose ``generation`` starts again at zero.
-    """
-    with state.mutation_lock:
-        existing = state.get_page_state(page_index)
-        before = existing if existing is not None else PageState(page_index=page_index)
-        if existing is None:
-            state.set_page_state(page_index, before)
-        start_generation = before.generation
-
-    def check(pstate: PageState | None) -> bool:
-        return pstate is before and before.generation in (start_generation, before.ocr_generation)
-
-    return check
-
-
 async def _ocr_single_page(
     *,
     runner: JobRunner,
@@ -207,7 +187,8 @@ async def _ocr_single_page(
             return "skipped"
 
     page_kind = _prior_confirmed_page_kind(project_state, page_idx)
-    commit_if = _unedited_since_now(project_state, page_idx) if force else _slot_is_empty
+    start = snapshot_page(project_state, expected_project, page_idx, store)
+    commit_if = start.still_unedited if force else start.still_unfilled
     ocr_coro = asyncio.to_thread(
         _run_leased_ocr_sync,
         project_state=project_state,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, Response
 from pdomain_book_contracts.annotation import PageKind, normalize_page_kind
 from pdomain_book_contracts.layout.text_hints import LayoutTextHint
@@ -23,6 +23,7 @@ from pydantic import BaseModel, BeforeValidator, Field
 from ..core.glyph.bulk_mark import GlyphBulkMarkParams, apply_bulk_mark
 from ..core.ground_truth_matcher import rematch_page
 from ..core.jobs import JobRunner, JobStatus
+from ..core.jobs.handlers._ocr_commit import snapshot_page
 from ..core.jobs.publication import job_change_broker
 from ..core.label_provenance import ProvenanceIsolationError, current_review_write
 from ..core.labeler_extension import LabelerPageExtension
@@ -536,6 +537,15 @@ def _bbox_to_coords(bbox: BBox) -> tuple[int, int, int, int]:
     return bbox.x, bbox.y, bbox.x + bbox.width, bbox.y + bbox.height
 
 
+def _refuse_unstored_page(pstate: PageState, store: LabelerPageStore | None) -> None:
+    """503 for a write to a page the store has no id for: it could not survive."""
+    if store is not None and pstate.page_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"page {pstate.page_index + 1} is not saved in the event store; reload or re-OCR it",
+        )
+
+
 def _save_to_store_best_effort(
     *,
     pstate: PageState,
@@ -558,8 +568,10 @@ def _save_to_store_best_effort(
         ``store`` and ``page_id`` were present but the write failed — callers
         must surface that (Wave 0.5 / P1-MUTATION-200: no silent HTTP 200).
     """
-    if store is None or pstate.page_id is None:
+    if store is None:
         return True
+    _refuse_unstored_page(pstate, store)
+    assert pstate.page_id is not None
     review = current_review_write()
     kind = "review"
     if changes:
@@ -833,7 +845,6 @@ def _prefetch_with_publication(
     from ..core.jobs.handlers.reload_ocr import (
         _finalize_reocr_outcome,
         _prior_confirmed_page_kind,
-        _slot_is_empty,
     )
 
     broker = job_change_broker(runner)
@@ -843,6 +854,9 @@ def _prefetch_with_publication(
         if state.loaded_project is not expected_project:
             return
     kind = _prior_confirmed_page_kind(state, page_index)
+    store = runner.context.get("page_store")
+    store = store if isinstance(store, LabelerPageStore) else None
+    start = snapshot_page(state, expected_project, page_index, store)
     lease = state.open_labeling_page(page_index)
     try:
         with state.bind_labeling_page(page_index, lease):
@@ -852,17 +866,16 @@ def _prefetch_with_publication(
         with broker.lock, state.get_page_lock(page_index), state.mutation_lock:
             if state.loaded_project is not expected_project:
                 return
-            store = runner.context.get("page_store")
-            _finalize_reocr_outcome(
+            _ = _finalize_reocr_outcome(
                 state,
                 page_index,
                 outcome,
                 page_kind_sent=kind,
-                page_store=store if isinstance(store, LabelerPageStore) else None,
+                page_store=store,
                 expected_project_id=expected_project.project_id,
                 change_broker=broker,
                 hydrate_sidecars=True,
-                commit_if=_slot_is_empty,
+                commit_if=start.still_unfilled,
             )
     finally:
         if lease is not None:
@@ -2070,6 +2083,7 @@ def save_page(
     # comment in ``_page_payload`` for the full mechanism (2026-09-18
     # empty-page-payload race).
     content_saved = False
+    _refuse_unstored_page(pstate, store)
     page_lock = project_state.get_page_lock(page_index)
     with page_lock:
         if store is not None and pstate.page_id is not None:
@@ -2115,13 +2129,8 @@ def save_page(
                         message=f"failed to persist page {page_index}: {exc}",
                     ).model_dump(),
                 )
-        elif store is None:
-            content_saved = True
         else:
-            log.debug(
-                "save_page: page %d has no page_id — not marking clean",
-                page_index,
-            )
+            content_saved = True
 
         if content_saved:
             pstate.last_saved_generation = pstate.generation
@@ -2347,6 +2356,7 @@ def rematch_gt(
                 message=(f"page {page_index} record carries no payload; load or run OCR first"),
             ).model_dump(),
         )
+    _refuse_unstored_page(pstate, page_store)
 
     # Resolve GT source text for this page via the project's
     # ground-truth map (keyed by image filename / stem variants).
@@ -2396,8 +2406,8 @@ def rematch_gt(
 
         # Content-blob autosave (Wave 0.3 / P0-REMATCH). The retired envelope
         # helper was a no-op after M5b; rematch mutates live Page GT and must
-        # re-serialize like word mutators. Intentionally skipped when no store
-        # or page_id (test / pre-registration paths).
+        # re-serialize like word mutators. Skipped when no store
+        # is wired; a page with no id was refused above.
         if page_store is not None and pstate.page_id is not None and callable(getattr(page, "to_dict", None)):
             try:
                 save_page_content_to_store(
@@ -2485,7 +2495,7 @@ def _confirm_page_kind_locked(
         prior_kind = page.page_kind
         prior_generation = pstate.generation
         page.page_kind = kind
-        pstate.generation += 1
+        pstate.bump_generation_nothing_to_lose()
 
         try:
             save_page_content_to_store(
@@ -2725,7 +2735,7 @@ def update_selection(
     page_lock = project_state.get_page_lock(page_index)
     with page_lock:
         pstate.selection = apply_selection(pstate.selection, body.mode, body.selection)
-        pstate.generation += 1
+        pstate.bump_generation_nothing_to_lose()
 
     payload = _page_payload(
         project_id=project_id,
