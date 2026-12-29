@@ -55,6 +55,7 @@ from ...page_lineage import retag_boundary_op
 from ..publication import job_change_broker
 
 if TYPE_CHECKING:
+    from ...models import JobResultFailure
     from ..runner import Job, JobRunner
 
 log = logging.getLogger(__name__)
@@ -130,6 +131,7 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
     """Auto-rotate all pages in a project — S8.3 real implementation."""
     from ....settings import Settings
     from ...notifications import NotificationKind, NotificationQueue
+    from ...page_state import PagePublishError
     from ...project_state import ProjectState
     from ..handlers.reload_ocr import _finalize_reocr_outcome, _get_page_loader, _prior_confirmed_page_kind
     from ..handlers.rotate import _rotate_png_on_disk, _within
@@ -185,6 +187,7 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
 
     rotated_pages: list[int] = []
     skipped_pages: list[int] = []
+    failures: list[JobResultFailure] = []
 
     for page_idx in range(page_count):
         # Cooperative cancel check — shared helper, see JobRunner.is_cancelled.
@@ -291,7 +294,9 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
         if chosen != 0:
             # Apply rotation: rotate on disk, re-OCR, persist metadata.
             log.debug("auto_rotate_all: rotating page=%d by %d°", page_idx, chosen)
+            original_image: bytes | None = None
             try:
+                original_image = src_path.read_bytes()
                 await asyncio.to_thread(_rotate_png_on_disk, src_path, chosen)
 
                 # pdomain-ocr-synth's docs/specs/2026-09-17-page-kind-review-
@@ -299,8 +304,6 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
                 # read before the fresh Page from run_ocr replaces this one.
                 page_kind = _prior_confirmed_page_kind(project_state, page_idx)
                 outcome = await asyncio.to_thread(loader.run_ocr, page_idx, page_kind=page_kind)
-                if runner.is_cancelled(job.job_id):
-                    return
                 # Recheck the confirmed kind under this page's lock first — a
                 # confirm can have landed on the OLD page while OCR ran with
                 # no lock held; see ``_finalize_reocr_outcome``.
@@ -313,6 +316,7 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
                     expected_project_id=project_id,
                     change_broker=job_change_broker(runner),
                 )
+                original_image = None  # committed: the rotated image stays
 
                 if store is not None:
                     with project_state._lock:
@@ -333,11 +337,17 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
 
                 rotated_pages.append(page_idx)
             except Exception as exc:
+                if original_image is not None:
+                    src_path.write_bytes(original_image)
                 log.warning(
                     "auto_rotate_all: rotation failed for page=%d: %s",
                     page_idx,
                     exc,
                 )
+                error = str(exc) if isinstance(exc, PagePublishError) else type(exc).__name__
+                failures.append({"page_index": page_idx, "error": error})
+                job.result["failures"] = list(failures)
+                job.result["failed_pages"] = len(failures)
         else:
             log.debug("auto_rotate_all: page=%d is already upright, skipping", page_idx)
 
@@ -348,7 +358,13 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
             message=f"Processed page {page_idx + 1}/{page_count}",
         )
 
-    if rotated_pages:
+    if failures:
+        notification_queue.queue(
+            NotificationKind.NEGATIVE,
+            f"Auto-rotate: {len(failures)} page(s) failed, {len(rotated_pages)} rotated. "
+            f"{failures[0]['error']}",
+        )
+    elif rotated_pages:
         notification_queue.queue(
             NotificationKind.POSITIVE,
             f"Auto-rotate complete: {len(rotated_pages)} page(s) rotated",

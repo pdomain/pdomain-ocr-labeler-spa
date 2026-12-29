@@ -87,7 +87,7 @@ from ....settings import Settings
 from ...device_info import describe_device
 from ...notifications import NotificationKind, NotificationQueue
 from ...ocr.device_pref import resolve_ocr_device_override
-from ...page_state import PageLoadOutcome
+from ...page_state import PageLoadOutcome, PagePublishError
 from ...project_state import ProjectState
 from ..publication import job_change_broker
 from .reload_ocr import (
@@ -211,16 +211,20 @@ async def handle_load_page(runner: JobRunner, job: Job) -> None:
         )
         raise RuntimeError(curated_message) from exc
 
-    _finalize_reocr_outcome(
-        project_state,
-        page_index,
-        outcome,
-        page_kind_sent=page_kind,
-        page_store=runner.context.get("page_store"),
-        expected_project_id=project_id,
-        change_broker=job_change_broker(runner),
-        commit_if=_slot_is_empty,
-    )
+    try:
+        _finalize_reocr_outcome(
+            project_state,
+            page_index,
+            outcome,
+            page_kind_sent=page_kind,
+            page_store=runner.context.get("page_store"),
+            expected_project_id=project_id,
+            change_broker=job_change_broker(runner),
+            commit_if=_slot_is_empty,
+        )
+    except PagePublishError as exc:
+        notification_queue.queue(NotificationKind.NEGATIVE, f"OCR failed: {exc}")
+        raise
 
     # Stage 3 — terminal "done" message, so the SSE terminal frame reads as
     # something other than the last progress message by coincidence.

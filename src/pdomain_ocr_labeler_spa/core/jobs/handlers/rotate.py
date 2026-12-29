@@ -90,6 +90,7 @@ async def handle_rotate_page(runner: JobRunner, job: Job) -> None:
     """
     from ....settings import Settings
     from ...notifications import NotificationKind, NotificationQueue
+    from ...page_state import PagePublishError
     from ...project_state import ProjectState
     from ..handlers.reload_ocr import _finalize_reocr_outcome, _get_page_loader, _prior_confirmed_page_kind
 
@@ -160,6 +161,7 @@ async def handle_rotate_page(runner: JobRunner, job: Job) -> None:
             f"rotate_page: path-containment violation — {src_path} is outside project root {project_root}"
         )
 
+    original_image = src_path.read_bytes()
     await asyncio.to_thread(_rotate_png_on_disk, src_path, degrees)
     log.debug("rotate_page: rotated on-disk image %s by %d°", src_path, degrees)
 
@@ -176,9 +178,13 @@ async def handle_rotate_page(runner: JobRunner, job: Job) -> None:
     # Page from run_ocr replaces this one.
     page_kind = _prior_confirmed_page_kind(project_state, page_index)
 
+    # From here the image and the page must stay in step: a finished OCR result
+    # is committed even after a cancel, and an OCR that did not finish (a
+    # provider such as Tesseract aborts on cancel) restores the image.
     try:
         outcome = await asyncio.to_thread(loader.run_ocr, page_index, page_kind=page_kind)
     except Exception as exc:
+        src_path.write_bytes(original_image)
         notification_queue.queue(
             NotificationKind.NEGATIVE,
             f"OCR failed for page {page_index + 1} after rotation: {exc}",
@@ -198,17 +204,20 @@ async def handle_rotate_page(runner: JobRunner, job: Job) -> None:
     # landed on the OLD page while OCR ran with no lock held; see
     # ``_finalize_reocr_outcome``.
     store = ctx.get("page_store")
-    if runner.is_cancelled(job.job_id):
-        return
-    _finalize_reocr_outcome(
-        project_state,
-        page_index,
-        outcome,
-        page_kind_sent=page_kind,
-        page_store=store,
-        expected_project_id=project_id,
-        change_broker=job_change_broker(runner),
-    )
+    try:
+        _finalize_reocr_outcome(
+            project_state,
+            page_index,
+            outcome,
+            page_kind_sent=page_kind,
+            page_store=store,
+            expected_project_id=project_id,
+            change_broker=job_change_broker(runner),
+        )
+    except PagePublishError as exc:
+        src_path.write_bytes(original_image)
+        notification_queue.queue(NotificationKind.NEGATIVE, f"Rotation failed: {exc}")
+        raise
 
     await runner.update_progress(
         job.job_id,

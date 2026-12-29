@@ -155,6 +155,8 @@ def test_ocr_all_runs_cold_pages_skips_warm_and_populates_result(tmp_path: Path)
             "ocr_pages": 1,
             "skipped_pages": 2,
             "skipped_indices": [0, 1],
+            "kept_edited_pages": 0,
+            "kept_edited_indices": [],
             "failed_pages": 0,
             "failures": [],
         }

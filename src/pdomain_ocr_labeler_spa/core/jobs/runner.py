@@ -136,6 +136,10 @@ def _build_public_result(job: Job) -> PublicJobResult:
         result["ocr_pages"] = job.result["ocr_pages"]
     if "failed_pages" in job.result:
         result["failed_pages"] = job.result["failed_pages"]
+    if "kept_edited_pages" in job.result:
+        result["kept_edited_pages"] = job.result["kept_edited_pages"]
+    if "kept_edited_indices" in job.result:
+        result["kept_edited_indices"] = job.result["kept_edited_indices"]
     if "refined" in job.payload:
         result["refined"] = job.payload["refined"]
     if "run_id" in job.payload:

@@ -385,6 +385,9 @@ class JobResult(TypedDict, total=False):
 
     - ``save_project``: ``failures``, ``skipped_pages`` (int — pages not yet
       registered in the store), ``skipped_indices``.
+    - ``ocr_all``: ``ocr_pages``, ``skipped_pages``/``skipped_indices`` (already
+      loaded), ``kept_edited_pages``/``kept_edited_indices`` (changed while a
+      forced OCR ran), ``failed_pages``, ``failures``.
     - ``refine_bboxes``: ``refined`` (int — words touched).
     - ``propose_page_kinds``: ``run_id``, ``proposal_count``.
     - ``export``: ``words_exported_detection``, ``words_exported_recognition``,
@@ -400,6 +403,8 @@ class JobResult(TypedDict, total=False):
     skipped_pages: int
     skipped_indices: list[int]
     ocr_pages: int
+    kept_edited_pages: int
+    kept_edited_indices: list[int]
     failed_pages: int
     refined: int
     run_id: str

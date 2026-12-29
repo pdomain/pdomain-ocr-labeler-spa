@@ -136,34 +136,37 @@ def lineage_expired(
     return now >= linked + retention
 
 
-def link_replacement(
-    store: LabelerPageStore,
-    *,
-    project_id: str,
-    new_aggregate: PageAggregate,
-    page_index: int,
-    boundary_op: BoundaryOp,
-    now: datetime | None = None,
-) -> None:
-    """Link *new_aggregate* to the page aggregate currently in this slot.
-
-    A first OCR, a NIL gap, or a slot that already points at this aggregate
-    writes nothing. Replacing the old aggregate's namespace re-stamps
-    ``superseded_by`` onto the newest successor and keeps that aggregate's
-    own ``previous_page_id``.
-    """
+def slot_page_id(store: LabelerPageStore, *, project_id: str, page_index: int) -> uuid.UUID | None:
+    """The page the project index names at ``page_index``, or ``None``."""
     from eventsourcing.application import AggregateNotFoundError
 
     try:
         project = store.get_project(project_uuid_for(project_id))
     except AggregateNotFoundError:
-        return
-    page_ids = list(project.record.page_ids)
-    if page_index < 0 or page_index >= len(page_ids):
-        return
-    previous_id = page_ids[page_index]
+        return None
+    page_ids = project.record.page_ids
+    if page_index < 0 or page_index >= len(page_ids) or page_ids[page_index] == NIL_PAGE_ID:
+        return None
+    return page_ids[page_index]
+
+
+def link_replacement(
+    store: LabelerPageStore,
+    *,
+    previous_id: uuid.UUID | None,
+    new_aggregate: PageAggregate,
+    boundary_op: BoundaryOp,
+    now: datetime | None = None,
+) -> None:
+    """Link *new_aggregate* to the page aggregate it replaced in its slot.
+
+    A first OCR, a NIL gap, or a slot that already pointed at this aggregate
+    writes nothing. Replacing the old aggregate's namespace re-stamps
+    ``superseded_by`` onto the newest successor and keeps that aggregate's
+    own ``previous_page_id``.
+    """
     new_id = new_aggregate.record.page_id
-    if previous_id in (NIL_PAGE_ID, new_id):
+    if previous_id is None or previous_id in (NIL_PAGE_ID, new_id):
         return
     moment = (now if now is not None else datetime.now(UTC)).isoformat()
     try:

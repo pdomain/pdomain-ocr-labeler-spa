@@ -4922,6 +4922,9 @@ export interface components {
          *
          *     - ``save_project``: ``failures``, ``skipped_pages`` (int — pages not yet
          *       registered in the store), ``skipped_indices``.
+         *     - ``ocr_all``: ``ocr_pages``, ``skipped_pages``/``skipped_indices`` (already
+         *       loaded), ``kept_edited_pages``/``kept_edited_indices`` (changed while a
+         *       forced OCR ran), ``failed_pages``, ``failures``.
          *     - ``refine_bboxes``: ``refined`` (int — words touched).
          *     - ``propose_page_kinds``: ``run_id``, ``proposal_count``.
          *     - ``export``: ``words_exported_detection``, ``words_exported_recognition``,
@@ -4941,6 +4944,10 @@ export interface components {
             skipped_indices?: number[];
             /** Ocr Pages */
             ocr_pages?: number;
+            /** Kept Edited Pages */
+            kept_edited_pages?: number;
+            /** Kept Edited Indices */
+            kept_edited_indices?: number[];
             /** Failed Pages */
             failed_pages?: number;
             /** Refined */

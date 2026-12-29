@@ -39,7 +39,13 @@ from ..core.models import (
 )
 from ..core.page_kind.proposal_log import PageKindProposalLog
 from ..core.page_kind.reviewed_store import PageKindReviewedStore
-from ..core.page_state import PageLoader, ensure_page_model, save_page_content_to_store, save_page_to_store
+from ..core.page_state import (
+    PageLoader,
+    PagePublishError,
+    ensure_page_model,
+    save_page_content_to_store,
+    save_page_to_store,
+)
 from ..core.page_to_line_matches import page_to_line_matches
 from ..core.persistence.config_yaml import AppConfig
 from ..core.persistence.ground_truth import find_ground_truth_text
@@ -815,6 +821,8 @@ def _prefetch_adjacent_pages(
             else:
                 _prefetch_with_publication(project_state, runner, loader, target, expected_project=project)
             log.debug("prefetch: page %d loaded (offset +%d)", target, offset)
+        except PagePublishError:
+            log.warning("prefetch: page %d was not loaded", target, exc_info=True)
         except Exception as exc:  # pragma: no cover - defensive
             log.debug("prefetch: page %d failed (offset +%d): %s", target, offset, exc)
 
@@ -2184,15 +2192,24 @@ def load_page(
     # state; clearing here keeps the contract explicit and means a
     # future swap to a precedence-aware ``force_reload`` flag on
     # ``ensure_page_model`` won't change observable behavior).
-    project_state._page_states.pop(page_index, None)
+    previous = project_state._page_states.pop(page_index, None)
 
     # Call the dispatcher. Holds the project lock for the lane probes
     # + optional OCR run.
-    ensure_page_model(
-        project_state,
-        page_index,
-        loader=loader,  # type: ignore[arg-type]
-    )
+    try:
+        ensure_page_model(
+            project_state,
+            page_index,
+            loader=loader,
+        )
+    except PagePublishError as exc:
+        if previous is not None:
+            project_state._page_states[page_index] = previous
+        log.warning("reload page: project=%s page=%d", project_id, page_index, exc_info=True)
+        return JSONResponse(
+            status_code=500,
+            content=ApiError(error="page_publish_failed", message=str(exc)).model_dump(),
+        )
 
     payload = _page_payload(
         project_id=project_id,

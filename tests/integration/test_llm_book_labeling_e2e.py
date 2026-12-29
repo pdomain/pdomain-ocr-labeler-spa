@@ -407,6 +407,8 @@ def test_mock_subscription_labels_prepared_book_without_contaminating_eval(
         ocr = _call(control, "ocr-all", _PROJECT, body={"force": True}, wait=True)
         assert ocr["result"] == {
             "ocr_pages": 3,
+            "kept_edited_pages": 0,
+            "kept_edited_indices": [],
             "failed_pages": 0,
             "failures": [],
             "skipped_pages": 0,

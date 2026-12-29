@@ -21,6 +21,9 @@ Structured output (``job.result``)
 ``ocr_pages``       int                    — pages newly OCR'd.
 ``skipped_pages``   int                    — pages skipped (already OCR'd).
 ``skipped_indices`` list[int]              — 0-based indices of skipped pages.
+``kept_edited_pages``   int                — forced pages kept because they changed
+                                    while their OCR ran.
+``kept_edited_indices`` list[int]          — 0-based indices of those pages.
 ``failed_pages``    int                    — pages whose OCR failed.
 ``failures``        list[JobResultFailure] — curated per-page error records.
 """
@@ -36,7 +39,7 @@ from ....adapters.ocr.tesseract import OCRCancelledError
 from ....settings import Settings
 from ...models import JobResultFailure
 from ...notifications import NotificationKind, NotificationQueue
-from ...page_state import PageLoader, PageLoadOutcome, ensure_page_model
+from ...page_state import PageLoader, PageLoadOutcome, PagePublishError, ensure_page_model
 from ...project_state import PageState, ProjectState
 from ..publication import job_change_broker
 from ._labeling_page_lease import leased_labeling_page
@@ -102,6 +105,7 @@ class _OcrAllStats:
 
     ocr_pages: int = 0
     skipped_indices: list[int] = field(default_factory=list)
+    kept_edited_indices: list[int] = field(default_factory=list)
     failures: list[JobResultFailure] = field(default_factory=list)
 
 
@@ -109,6 +113,8 @@ def _record_result(job: Job, stats: _OcrAllStats) -> None:
     job.result["ocr_pages"] = stats.ocr_pages
     job.result["skipped_pages"] = len(stats.skipped_indices)
     job.result["skipped_indices"] = list(stats.skipped_indices)
+    job.result["kept_edited_pages"] = len(stats.kept_edited_indices)
+    job.result["kept_edited_indices"] = list(stats.kept_edited_indices)
     job.result["failed_pages"] = len(stats.failures)
     job.result["failures"] = list(stats.failures)
 
@@ -157,11 +163,21 @@ def _run_leased_ocr_sync(
         return loader.run_ocr(page_idx, page_kind=page_kind)
 
 
-def _unedited_since(start_generation: int) -> Callable[[PageState | None], bool]:
-    """Commit rule for a forced re-OCR: never replace an edit made while it ran."""
+def _unedited_since_now(state: ProjectState, page_index: int) -> Callable[[PageState | None], bool]:
+    """Commit rule for a forced re-OCR: never replace an edit made while it ran.
+
+    The page must still be the same ``PageState`` object, because a reload
+    replaces it with one whose ``generation`` starts again at zero.
+    """
+    with state.mutation_lock:
+        existing = state.get_page_state(page_index)
+        before = existing if existing is not None else PageState(page_index=page_index)
+        if existing is None:
+            state.set_page_state(page_index, before)
+        start_generation = before.generation
 
     def check(pstate: PageState | None) -> bool:
-        return pstate is None or pstate.generation in (start_generation, pstate.ocr_generation)
+        return pstate is before and before.generation in (start_generation, before.ocr_generation)
 
     return check
 
@@ -177,7 +193,7 @@ async def _ocr_single_page(
     project_state: ProjectState,
     settings: Settings,
     store: LabelerPageStore | None,
-) -> Literal["ocr", "skipped", "cancelled"]:
+) -> Literal["ocr", "skipped", "kept_edited", "cancelled"]:
     _check_loaded_project_unchanged(project_state, expected_project)
     if not force:
         warm = await asyncio.to_thread(
@@ -191,8 +207,7 @@ async def _ocr_single_page(
             return "skipped"
 
     page_kind = _prior_confirmed_page_kind(project_state, page_idx)
-    before = project_state.get_page_state(page_idx)
-    commit_if = _unedited_since(0 if before is None else before.generation) if force else _slot_is_empty
+    commit_if = _unedited_since_now(project_state, page_idx) if force else _slot_is_empty
     ocr_coro = asyncio.to_thread(
         _run_leased_ocr_sync,
         project_state=project_state,
@@ -220,7 +235,9 @@ async def _ocr_single_page(
         commit_if=commit_if,
     )
     _check_loaded_project_unchanged(project_state, expected_project)
-    return "ocr" if committed else "skipped"
+    if committed:
+        return "ocr"
+    return "kept_edited" if force else "skipped"
 
 
 async def _finalize_cancellation(
@@ -253,7 +270,7 @@ async def _run_page_with_isolation(
     settings: Settings,
     store: LabelerPageStore | None,
     failures: list[JobResultFailure],
-) -> Literal["ocr", "skipped", "cancelled", "failed"]:
+) -> Literal["ocr", "skipped", "kept_edited", "cancelled", "failed"]:
     try:
         return await _ocr_single_page(
             runner=runner,
@@ -268,6 +285,10 @@ async def _run_page_with_isolation(
         )
     except OCRCancelledError:
         return "cancelled"
+    except PagePublishError as exc:
+        log.warning("ocr_all: project=%s page=%d", expected_project.project_id, page_idx, exc_info=True)
+        failures.append({"page_index": page_idx, "error": str(exc)})
+        return "failed"
     except TimeoutError:
         if runner.is_cancelled(job.job_id):
             return "cancelled"
@@ -397,6 +418,8 @@ async def handle_ocr_all(runner: JobRunner, job: Job) -> None:
             return
         if outcome_status == "skipped":
             stats.skipped_indices.append(page_idx)
+        elif outcome_status == "kept_edited":
+            stats.kept_edited_indices.append(page_idx)
         elif outcome_status == "ocr":
             stats.ocr_pages += 1
 
@@ -405,6 +428,8 @@ async def handle_ocr_all(runner: JobRunner, job: Job) -> None:
         f"OCR-all complete: {stats.ocr_pages} OCR'd, {len(stats.skipped_indices)} skipped, "
         f"{len(stats.failures)} failed."
     )
+    if stats.kept_edited_indices:
+        summary += f" {len(stats.kept_edited_indices)} kept because they were edited during OCR."
     await runner.update_progress(job.job_id, current=total, total=total, message=summary)
     _queue_completion_notification(
         notification_queue,

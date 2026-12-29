@@ -149,6 +149,13 @@ class PageIndexOutOfRangeError(IndexError):
     """
 
 
+class PagePublishError(RuntimeError):
+    """A fresh OCR result could not be recorded in the project index.
+
+    The message is safe to send to a client.
+    """
+
+
 class PageImageNotFoundError(FileNotFoundError):
     """Loader couldn't find the on-disk image for the requested page.
 
@@ -506,6 +513,7 @@ __all__ = [
     "PageIndexOutOfRangeError",
     "PageLoadOutcome",
     "PageLoader",
+    "PagePublishError",
     "PageSource",
     "_resolve_save_directory",
     "ensure_page_model",

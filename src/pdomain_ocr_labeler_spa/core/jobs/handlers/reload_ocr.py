@@ -83,7 +83,7 @@ from pdomain_book_contracts.annotation import PageKind
 
 from ....settings import Settings
 from ...notifications import NotificationKind, NotificationQueue
-from ...page_state import PageLoader, PageLoadOutcome, save_page_content_to_store
+from ...page_state import PageLoader, PageLoadOutcome, PagePublishError, save_page_content_to_store
 from ...project_state import PageState, ProjectState
 from ..publication import job_change_broker
 
@@ -526,15 +526,19 @@ async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:
     current, message = _PROGRESS_STAGES[2]
     await runner.update_progress(job.job_id, current=current, total=_PROGRESS_TOTAL, message=message)
 
-    _finalize_reocr_outcome(
-        project_state,
-        page_index,
-        outcome,
-        page_kind_sent=page_kind,
-        page_store=runner.context.get("page_store"),
-        expected_project_id=project_id,
-        change_broker=job_change_broker(runner),
-    )
+    try:
+        _finalize_reocr_outcome(
+            project_state,
+            page_index,
+            outcome,
+            page_kind_sent=page_kind,
+            page_store=runner.context.get("page_store"),
+            expected_project_id=project_id,
+            change_broker=job_change_broker(runner),
+        )
+    except PagePublishError as exc:
+        notification_queue.queue(NotificationKind.NEGATIVE, f"OCR failed: {exc}")
+        raise
 
     # Stage 4 — 1.0 / "Done".
     current, message = _PROGRESS_STAGES[3]

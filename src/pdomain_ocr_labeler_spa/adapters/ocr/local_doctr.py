@@ -49,10 +49,11 @@ from ...core.exchange_models import (
 from ...core.labeler_sidecars import LegacyTypographyPayloadError
 from ...core.models import Project
 from ...core.ocr.predictor import PredictorCache
-from ...core.page_lineage import link_replacement
+from ...core.page_lineage import link_replacement, slot_page_id
 from ...core.page_state import (
     PageImageNotFoundError,
     PageLoadOutcome,
+    PagePublishError,
     PageSource,
 )
 from ...core.persistence.ground_truth import find_ground_truth_text
@@ -117,8 +118,8 @@ def _register_page_in_project(
     OCR'd before the lower ones — non-sequential navigation), the intervening
     gap slots are padded with the NIL uuid (``_NIL_PAGE_ID``), never this page's
     real id, so the restart read path cannot resolve a gap index to the wrong
-    page's content. Best-effort caller wraps this — a failure here must not turn
-    a good OCR into a 5xx.
+    page's content. A failure
+    propagates: the caller must not install a page the index does not name.
     """
     from eventsourcing.application import AggregateNotFoundError
     from pdomain_ops.page_aggregate import ProjectAggregate
@@ -161,9 +162,36 @@ def _publish_ocr_result(
     project: Any = None,
     boundary_op: Literal["reocr", "rotate"] = "reocr",
 ) -> None:
-    """Make a saved OCR aggregate the project's page at ``page_index``."""
+    """Make a saved OCR aggregate the project's page at ``page_index``.
+
+    Raises ``PagePublishError`` when the project index cannot be written; the
+    index then still names the previous page. Lineage and the review-count
+    journal are written after the index and are best-effort.
+    """
     content_hash = aggregate.record.provenance.nodes[aggregate.record.provenance.head_id].blob_refs[0]
     page_id = aggregate.record.page_id
+
+    # Register into the project aggregate so the restart read path can resolve
+    # page_index → page_id.
+    previous_id: uuid.UUID | None = None
+    if project is not None:
+        try:
+            previous_id = slot_page_id(store, project_id=project.project_id, page_index=page_index)
+            _register_page_in_project(
+                store=store,
+                project_id=project.project_id,
+                page_id=page_id,
+                page_index=page_index,
+            )
+        except Exception as exc:
+            raise PagePublishError(
+                f"could not record the OCR result for page {page_index + 1} in the project index; "
+                "the previous page was kept"
+            ) from exc
+        try:
+            link_replacement(store, previous_id=previous_id, new_aggregate=aggregate, boundary_op=boundary_op)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("run_ocr: lineage link failed for page=%d: %s", page_index, exc)
 
     # pdomain-ocr-synth's docs/specs/2026-09-18-one-answer-to-what-to-review-
     # next.md "A per-page count journal": a fresh OCR ingest writes the
@@ -174,31 +202,6 @@ def _publish_ocr_result(
     # count. Counts from *this* page, whose words are unvalidated by
     # construction (a fresh OCR result carries no ``"validated"`` labels).
     append_word_review_counts_best_effort(page=page, store=store, content_hash=content_hash)
-
-    # Register into the project aggregate so the restart read path can resolve
-    # page_index → page_id. Best-effort: a project-write failure must not lose
-    # the (already-saved) page aggregate.
-    if project is not None:
-        try:
-            link_replacement(
-                store,
-                project_id=project.project_id,
-                new_aggregate=aggregate,
-                page_index=page_index,
-                boundary_op=boundary_op,
-            )
-            _register_page_in_project(
-                store=store,
-                project_id=project.project_id,
-                page_id=page_id,
-                page_index=page_index,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning(
-                "run_ocr: project-aggregate registration failed for page=%d: %s",
-                page_index,
-                exc,
-            )
 
 
 def _ingest_ocr_result(
