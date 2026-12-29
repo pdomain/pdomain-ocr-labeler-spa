@@ -1322,6 +1322,7 @@ def append_typography_correction(
                 raise HTTPException(
                     status_code=422, detail="replacement artifact publication failed"
                 ) from exc
+        state.note_page_edit(page_index)
         # P2-TYPOGRAPHY-ROLLUP: append only after the correction above has
         # durably succeeded — mirrors save_page_content_to_store's "append
         # only after the head write has succeeded" ordering — and the
@@ -1817,6 +1818,8 @@ def append_typography_corrections_batch(
             project_root=project.project_root,
             page_index=page_index,
         )
+        if entries:
+            state.note_page_edit(page_index)
         review = typography_page_review(project_id, page_index, state)
         return TypographyCorrectionBatchResponse(
             project_id=project_id,
@@ -1891,6 +1894,7 @@ def set_imported_text_validation(
                 )
             except StaleImportedTextValidationError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
+        state.note_page_edit(page_index)
         return _imported_text_response(project, page_index, head)
 
 

@@ -60,6 +60,8 @@ class AutomationBroker:
     def __init__(self, *, history_size: int = 512, subscriber_size: int = 128) -> None:
         if history_size < 1 or subscriber_size < 1:
             raise ValueError("buffer sizes must be positive")
+        # Outermost of the three: broker, then ProjectState's project lock,
+        # then a page lock. See ``ProjectState.__init__``.
         self.lock = threading.RLock()
         self._revision = 0
         self.history: deque[AutomationEvent] = deque(maxlen=history_size)

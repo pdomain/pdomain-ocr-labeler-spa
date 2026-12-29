@@ -243,7 +243,17 @@ class ProjectState:
         # reentrancy adds no new behavior for them — same reasoning
         # ``core/persistence/book_labeling_session.py`` already used for its
         # own lock.
+        # Lock order, for every thread: automation ``broker.lock``, then this
+        # project lock, then one page lock. Never take the project lock (or
+        # call anything that does, such as ``open_labeling_page``) while holding
+        # a page lock that was not taken under it. A block that needs both
+        # takes ``mutation_lock`` first. ``get_page_lock`` is safe anywhere.
+        # OCR runs with no page lock.
         self._lock = threading.RLock()
+        self._page_edits: dict[int, int] = {}
+        # Guards only the page-lock table. Nothing else is taken while it is
+        # held, so ``get_page_lock`` is safe under a page lock.
+        self._page_locks_guard = threading.Lock()
         self._loaded_project: Project | None = None
         self._loaded_labeling_bundle: LoadedLabelingBundle | None = None
         self._book_labeling_session: BookLabelingSession | None = None
@@ -395,7 +405,8 @@ class ProjectState:
             self._loaded_labeling_bundle = labeling_bundle
             self._book_labeling_session = book_labeling_session
             self._page_states = {}
-            self._page_locks = {}
+            with self._page_locks_guard:
+                self._page_locks = {}
             self._pending_load_jobs = {}
             self._current_page_index = project.current_page_index
             self._generation += 1
@@ -413,7 +424,8 @@ class ProjectState:
             self._close_labeling_resources_locked()
             self._loaded_project = None
             self._page_states = {}
-            self._page_locks = {}
+            with self._page_locks_guard:
+                self._page_locks = {}
             self._pending_load_jobs = {}
             self._current_page_index = 0
             self._generation += 1
@@ -520,6 +532,17 @@ class ProjectState:
         if session is not None:
             session.close()
 
+    def note_page_edit(self, page_index: int) -> None:
+        """Count a review written beside the page, so a re-OCR keeps the page.
+
+        Typography reviews live in their own log and leave ``PageState`` alone.
+        Call with the page lock held.
+        """
+        self._page_edits[page_index] = self.page_edit_count(page_index) + 1
+
+    def page_edit_count(self, page_index: int) -> int:
+        return self._page_edits.get(page_index, 0)
+
     def get_page_lock(self, page_index: int) -> threading.RLock:
         """Return (creating if needed) the per-page mutation lock.
 
@@ -548,7 +571,7 @@ class ProjectState:
         locks with the previous one — different page indices, different
         consumers).
         """
-        with self._lock:
+        with self._page_locks_guard:
             lock = self._page_locks.get(page_index)
             if lock is None:
                 lock = threading.RLock()

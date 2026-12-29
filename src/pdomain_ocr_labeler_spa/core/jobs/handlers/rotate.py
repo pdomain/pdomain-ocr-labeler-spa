@@ -189,7 +189,7 @@ async def handle_rotate_page(runner: JobRunner, job: Job) -> None:
             source=source,
             encode=partial(_rotated_png, degrees=degrees, source=src_path),
             loader=loader,
-            page_kind=partial(_prior_confirmed_page_kind, project_state, page_index),
+            page_kind=partial(_prior_confirmed_page_kind, project_state, page_index, loader),
         )
     except PagePublishError as exc:
         notification_queue.queue(NotificationKind.NEGATIVE, f"Rotation failed: {exc}")

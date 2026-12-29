@@ -329,7 +329,7 @@ async def handle_auto_rotate_all(runner: JobRunner, job: Job) -> None:
                     source="auto",
                     encode=partial(_rotated_png, degrees=chosen, source=src_path),
                     loader=loader,
-                    page_kind=partial(_prior_confirmed_page_kind, project_state, page_idx),
+                    page_kind=partial(_prior_confirmed_page_kind, project_state, page_idx, loader),
                 )
             except Exception as exc:
                 log.warning("auto_rotate_all: rotation failed for page=%d: %s", page_idx, exc)

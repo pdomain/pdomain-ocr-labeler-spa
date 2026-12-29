@@ -94,11 +94,10 @@ from .project_state import PageState, ProjectState
 from .review_counts import append_word_review_counts_best_effort
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from pdomain_book_contracts.annotation import PageKind
 
     from .label_provenance import ReviewWrite
+    from .page_lineage import BoundaryOp
 
 
 def _node_extra(stored: ReviewWrite | None) -> dict[str, Any] | None:
@@ -130,7 +129,7 @@ class PageLoadOutcome:
     page_index: int
     source: PageSource
     payload: object
-    publish: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    publish: OcrPublish | None = field(default=None, compare=False, repr=False)
     """Point the project index at a fresh OCR result.
 
     ``run_ocr`` only writes the new page aggregate. Whoever accepts this
@@ -165,6 +164,12 @@ class PageImageNotFoundError(FileNotFoundError):
     raising on missing input would propagate as the engine's own
     exception type.
     """
+
+
+class OcrPublish(Protocol):
+    """Record a fresh OCR result as the project's page."""
+
+    def __call__(self, *, boundary_op: BoundaryOp = "reocr") -> None: ...
 
 
 @runtime_checkable

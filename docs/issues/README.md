@@ -30,7 +30,10 @@ than in per-machine harness memory.
 
 ## Open issues
 
-None.
+- [A process crash during a rotation leaves the page image rotated](2026-12-29-crash-during-rotation-leaves-image-rotated.md)
+- [Redo is unavailable when saving the forward link fails](2026-12-29-redo-unavailable-after-failed-forward-link.md)
+- [A hung OCR run during a rotation blocks server shutdown with no limit](2026-12-29-hung-ocr-blocks-shutdown.md)
+- [Projects already damaged by the re-OCR bugs are not repaired](2026-12-29-projects-damaged-by-reocr-races-are-not-repaired.md)
 
 Earlier deep-review, September, and November issue reports remain resolved and deleted. Their tombstones live in
 [the decision log](../context/decisions.md).

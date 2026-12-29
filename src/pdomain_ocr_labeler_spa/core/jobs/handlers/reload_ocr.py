@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from ...automation.events import AutomationBroker
+    from ...page_lineage import BoundaryOp
     from ...persistence.page_store import LabelerPageStore
     from ..runner import Job, JobRunner
 
@@ -209,7 +210,9 @@ def _read_edited_image_blob(
         return None
 
 
-def _prior_confirmed_page_kind(project_state: ProjectState, page_index: int) -> PageKind | None:
+def _prior_confirmed_page_kind(
+    project_state: ProjectState, page_index: int, loader: PageLoader | None = None
+) -> PageKind | None:
     """The page's current confirmed kind, read before OCR replaces its ``Page``.
 
     pdomain-ocr-synth's docs/specs/2026-09-17-page-kind-review-design.md
@@ -223,9 +226,12 @@ def _prior_confirmed_page_kind(project_state: ProjectState, page_index: int) -> 
     confirmed kind.
     """
     pstate = project_state.get_page_state(page_index)
-    if pstate is None or pstate.page_record is None:
+    record = None if pstate is None else pstate.page_record
+    if record is None and loader is not None:
+        record = loader.load_labeled(page_index)
+    if record is None:
         return None
-    kind = getattr(pstate.page_record.payload, "page_kind", None)
+    kind = getattr(record.payload, "page_kind", None)
     return kind if isinstance(kind, PageKind) else None
 
 
@@ -290,6 +296,7 @@ def _finalize_reocr_outcome(
     change_broker: AutomationBroker | None = None,
     hydrate_sidecars: bool = False,
     commit_if: Callable[[PageState | None], bool] | None = None,
+    boundary_op: BoundaryOp = "reocr",
 ) -> bool:
     """Commit ``outcome`` as the page, unless ``commit_if`` rejects the slot.
 
@@ -307,6 +314,7 @@ def _finalize_reocr_outcome(
             page_store=page_store,
             expected_project_id=expected_project_id,
             commit_if=commit_if,
+            boundary_op=boundary_op,
         )
         after = project_state.get_page_state(page_index)
         if hydrate_sidecars and after is not None and after.generation != generation:
@@ -332,6 +340,7 @@ def _finalize_reocr_outcome_locked(
     page_store: Any | None,
     expected_project_id: str,
     commit_if: Callable[[PageState | None], bool] | None,
+    boundary_op: BoundaryOp,
 ) -> bool:
     """Recheck the confirmed kind for a race, then swap in the OCR outcome.
 
@@ -379,14 +388,16 @@ def _finalize_reocr_outcome_locked(
         )
         return False
     page_lock = project_state.get_page_lock(page_index)
-    with page_lock, project_state.mutation_lock:
+    with project_state.mutation_lock, page_lock:
         if commit_if is not None and not commit_if(project_state.get_page_state(page_index)):
             log.info("_finalize_reocr_outcome: page=%d changed while OCR ran; result discarded", page_index)
             return False
         if outcome.publish is not None:
-            outcome.publish()
+            outcome.publish(boundary_op=boundary_op)
         current_kind = _prior_confirmed_page_kind(project_state, page_index)
-        if current_kind != page_kind_sent:
+        old = project_state.get_page_state(page_index)
+        # With no page in memory there is nothing newer than what OCR was sent.
+        if old is not None and old.page_record is not None and current_kind != page_kind_sent:
             fresh_payload = getattr(outcome, "payload", None)
             if fresh_payload is not None and hasattr(fresh_payload, "page_kind"):
                 fresh_payload.page_kind = current_kind
@@ -480,7 +491,7 @@ async def handle_reload_ocr(runner: JobRunner, job: Job) -> None:
     # pdomain-ocr-synth's docs/specs/2026-09-17-page-kind-review-design.md
     # "Re-OCR and rotation keep the confirmed kind" — read before the fresh
     # Page replaces this one.
-    page_kind = _prior_confirmed_page_kind(project_state, page_index)
+    page_kind = _prior_confirmed_page_kind(project_state, page_index, loader)
     project = project_state.loaded_project
     if project is None or project.project_id != project_id:
         raise RuntimeError("reload_ocr: project changed since job was queued")

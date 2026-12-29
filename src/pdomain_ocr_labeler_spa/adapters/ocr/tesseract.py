@@ -22,7 +22,7 @@ from pdomain_book_tools.ocr.word import Word
 from PIL import Image
 
 from ...core.exchange_models import image_encoding_of, ocr_exchange_identity
-from ...core.page_state import PageImageNotFoundError, PageLoadOutcome, PageSource
+from ...core.page_state import OcrPublish, PageImageNotFoundError, PageLoadOutcome, PageSource
 from .base import OCRProvenance
 from .local_doctr import LocalDoctrPageLoader, _ingest_ocr_result, _publish_ocr_result
 
@@ -308,7 +308,7 @@ class TesseractPageLoader:
             cancelled=self.cancelled,
         )
         page.page_kind = page_kind
-        publish: Callable[[], None] | None = None
+        publish: OcrPublish | None = None
         with self.commit_guard() if self.commit_guard is not None else nullcontext():
             if self.cancelled is not None and self.cancelled():
                 raise OCRCancelledError("Tesseract OCR cancelled")

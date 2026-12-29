@@ -55,7 +55,7 @@ def ready_view_resolver(
         project = project_state.loaded_project
         if project is None or project.project_id != project_id or not 0 <= page_index < project.total_pages:
             return None
-        with project_state.get_page_lock(page_index):
+        with project_state.mutation_lock, project_state.get_page_lock(page_index):
             state = project_state.get_page_state(page_index)
             ready = ReadyView(
                 project_id=project_id,

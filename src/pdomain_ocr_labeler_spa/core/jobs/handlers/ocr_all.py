@@ -186,7 +186,7 @@ async def _ocr_single_page(
         if warm:
             return "skipped"
 
-    page_kind = _prior_confirmed_page_kind(project_state, page_idx)
+    page_kind = _prior_confirmed_page_kind(project_state, page_idx, loader)
     start = snapshot_page(project_state, expected_project, page_idx, store)
     commit_if = start.still_unedited if force else start.still_unfilled
     ocr_coro = asyncio.to_thread(

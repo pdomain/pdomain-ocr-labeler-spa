@@ -8,9 +8,11 @@ that a reopened project never reads.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib
 import threading
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,10 +22,11 @@ import cv2
 import pytest
 from eventsourcing.application import AggregateNotFoundError
 from fastapi.testclient import TestClient
+from pdomain_book_contracts.annotation import PageKind
 
 from pdomain_ocr_labeler_spa.adapters.ocr import local_doctr, tesseract
 from pdomain_ocr_labeler_spa.adapters.ocr.local_doctr import LocalDoctrPageLoader
-from pdomain_ocr_labeler_spa.api import review_provenance
+from pdomain_ocr_labeler_spa.api import review_provenance, typography
 from pdomain_ocr_labeler_spa.api.pages import _prefetch_adjacent_pages
 from pdomain_ocr_labeler_spa.bootstrap import build_app
 from pdomain_ocr_labeler_spa.core.jobs.publication import job_change_broker
@@ -33,6 +36,7 @@ from pdomain_ocr_labeler_spa.core.page_lineage import lineage_of, project_uuid_f
 from pdomain_ocr_labeler_spa.core.page_state import PagePublishError, ensure_page_model
 from pdomain_ocr_labeler_spa.core.persistence import atomic
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
+from tests.integration import test_typography_page_hash_granularity as typography_tests
 from tests.integration.test_ocr_all_job import _make_page, _make_settings, _setup_project, _wait_job
 from tests.integration.test_rotate_job import _make_png
 
@@ -695,3 +699,273 @@ def test_refused_write_does_not_hide_an_edit_from_forced_ocr_all(
 
     assert _state(session)[1:] == ("ocr0-1", "human")
     assert _job(session, job_id)["result"]["kept_edited_indices"] == [_PAGE]
+
+
+# ── changes made while a re-OCR runs, third round ──────────────────────
+
+
+class _OrderedLock:
+    """Wrap a lock and record a project lock taken under a page lock."""
+
+    def __init__(self, lock: threading.RLock, kind: str, held: threading.local, bad: list[str]) -> None:
+        self._lock, self._kind, self._held, self._bad = lock, kind, held, bad
+
+    def __enter__(self) -> None:
+        stack: list[str] = self._held.__dict__.setdefault("stack", [])
+        if self._kind == "project" and "page" in stack and "project" not in stack:
+            self._bad.append("".join(traceback.format_stack(limit=6)))
+        _ = self._lock.acquire()
+        stack.append(self._kind)
+
+    def __exit__(self, *_exc: object) -> None:
+        stack: list[str] = self._held.stack
+        del stack[len(stack) - 1 - stack[::-1].index(self._kind)]
+        self._lock.release()
+
+
+def _track_lock_order(state: Any, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    held, bad = threading.local(), []
+    get_page_lock = state.get_page_lock
+    monkeypatch.setattr(state, "_lock", _OrderedLock(state._lock, "project", held, bad))
+    monkeypatch.setattr(
+        state, "get_page_lock", lambda index: _OrderedLock(get_page_lock(index), "page", held, bad)
+    )
+    return bad
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["reload-ocr", "rotate", "ocr-all", "auto-rotate-all"])
+def test_reocr_takes_the_project_lock_before_a_page_lock(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    bad = _track_lock_order(session.app.state.project_state, monkeypatch)
+    job_id = _start(session, action)
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    session.finish_job()
+
+    assert _job(session, job_id)["status"] == "complete"
+    assert bad == []
+
+
+@pytest.mark.integration
+def test_prefetch_takes_the_project_lock_before_a_page_lock(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = session.app.state.project_state
+    state._page_states.clear()
+    bad = _track_lock_order(state, monkeypatch)
+    session.doctr.release[1].set()
+
+    _prefetch_adjacent_pages(state, session.app.state.job_runner, session.app.state.settings, 0)
+
+    assert bad == []
+
+
+@pytest.mark.integration
+def test_shutdown_while_the_image_is_being_rotated_leaves_it_alone(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rotation = importlib.import_module("pdomain_book_tools.ocr.rotation")
+    rotate_image = rotation.rotate_image
+    encoding, finish = threading.Event(), threading.Event()
+
+    def slow_rotate(*args: object) -> object:
+        encoding.set()
+        assert finish.wait(_TIMEOUT)
+        return rotate_image(*args)
+
+    monkeypatch.setattr(rotation, "rotate_image", slow_rotate)
+    session.doctr.release[1].set()
+    _ = _start(session, "rotate")
+    assert encoding.wait(_TIMEOUT)
+    runner = session.app.state.job_runner
+    stop = runner.stop
+
+    async def stop_then_let_encoding_finish() -> None:
+        asyncio.get_running_loop().call_soon(finish.set)
+        await stop()
+
+    monkeypatch.setattr(runner, "stop", stop_then_let_encoding_finish)
+    session.close()
+
+    assert _image_size(session.image) == _UNROTATED
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["ocr-all", "rotate", "reload-ocr"])
+def test_edit_on_a_page_opened_after_the_job_started_survives_a_reload(
+    session: _Session, action: str
+) -> None:
+    _human_edit(session)
+    session.app.state.project_state._page_states.clear()
+    job_id = _start(session, action)
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    assert session.client.get(f"/api/projects/ocrbook/pages/{_PAGE}").status_code == 200
+    _human_edit(session, "during")
+    assert session.client.post(f"/api/projects/ocrbook/pages/{_PAGE}/load").status_code == 200
+    session.finish_job()
+
+    assert _job(session, job_id)["status"] == "complete"
+    assert _state(session) == (_UNROTATED, "ocr0-1", "during")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("route", ["single", "batch", "imported-text"])
+def test_typography_review_during_reocr_keeps_the_page(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    monkeypatch.setattr(typography_tests, "_PROJECT_ID", "ocrbook")
+    monkeypatch.setattr(typography_tests, "_PAGE_INDEX", _PAGE)
+    job_id = _start(session, "reload-ocr")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    base = f"/api/projects/ocrbook/pages/{_PAGE}/typography"
+    word_id = typography_tests._word_id(typography_tests._get_payload(session.client), 0)
+    if route == "single":
+        response = typography_tests._complete_review(session.client, word_id, source_evidence_id="seed-x")
+    elif route == "batch":
+        response = session.client.post(
+            f"{base}/corrections-batch",
+            json={
+                "labeler_id": "tester",
+                "taxonomy_version": typography.TYPOGRAPHY_TAXONOMY.version,
+                "taxonomy_hash": typography.TYPOGRAPHY_TAXONOMY.taxonomy_hash,
+                "grapheme_map_version": typography.GRAPHEME_SEGMENTATION_VERSION,
+                "overrides": [],
+                "mark_remaining_regular": True,
+            },
+        )
+    else:
+        # Imported text needs a labeling bundle; stub the log it writes to.
+        head = SimpleNamespace(validated=True)
+        log = SimpleNamespace(append=lambda *a, **k: head)
+        monkeypatch.setattr(typography, "_imported_text_binding", lambda *a: None)
+        monkeypatch.setattr(typography, "_imported_text_log", lambda *a: log)
+        monkeypatch.setattr(
+            typography,
+            "_imported_text_response",
+            lambda *a: typography.ImportedTextValidationResponse.model_construct(),
+        )
+        response = session.client.post(
+            f"{base}/words/{word_id}/text-validation",
+            json={"validated": True, "expected_head": "x" * 64},
+        )
+    assert response.status_code == 200, response.text
+    session.finish_job()
+
+    assert _job(session, job_id)["result"] == {"kept_edited_pages": 1, "kept_edited_indices": [_PAGE]}
+    assert _state(session)[1] == "ocr0-1"
+
+
+@pytest.mark.integration
+def test_undo_restores_the_image_when_rotation_metadata_was_not_saved(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _human_edit(session)
+    store = session.app.state.job_runner.context["page_store"]
+    save_page = store.save_page
+
+    def fail_rotation_metadata(aggregate: Any) -> object:
+        if aggregate.record.rotation_source == "manual":
+            raise OSError("disk full")
+        return save_page(aggregate)
+
+    monkeypatch.setattr(store, "save_page", fail_rotation_metadata)
+    _ = _start(session, "rotate")
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    session.finish_job()
+    assert _image_size(session.image) != _UNROTATED
+    monkeypatch.setattr(store, "save_page", save_page)
+
+    _undo(session)
+
+    assert _state(session) == (_UNROTATED, "ocr0-1", "human")
+
+
+def _page_kind_on_disk(session: _Session) -> object:
+    reopened = LabelerPageStore(project_dir=session.project_dir)
+    try:
+        loader = LocalDoctrPageLoader(
+            project=session.loader.project,
+            predictor_cache=_NoPredictor(),
+            detection_key="det",
+            recognition_key="rec",
+            hf_revision=None,
+            store=reopened,
+        )
+        outcome = loader.load_labeled(_PAGE)
+        assert outcome is not None
+        return getattr(outcome.payload, "page_kind", None)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("action", ["ocr-all", "rotate", "reload-ocr"])
+def test_reocr_of_a_page_not_in_memory_keeps_the_confirmed_kind(session: _Session, action: str) -> None:
+    kind = next(iter(PageKind))
+    confirmed = session.client.post(
+        f"/api/projects/ocrbook/pages/{_PAGE}/page-kind", json={"kind": kind.value}
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    session.app.state.project_state._page_states.clear()
+
+    job_id = _start(session, action)
+    assert session.doctr.entered[1].wait(_TIMEOUT)
+    session.finish_job()
+
+    assert _job(session, job_id)["status"] == "complete"
+    assert _page_kind_on_disk(session) == kind
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "url",
+    [f"{_WORDS}/gt", f"{_WORDS}/validated"],
+)
+def test_refused_write_to_an_unstored_page_changes_nothing(session: _Session, url: str) -> None:
+    pstate = session.app.state.project_state.get_page_state(_PAGE)
+    pstate.page_id = None
+    before = (pstate.generation, pstate.revision, pstate.page_record.payload.lines[0].words[0].to_dict())
+
+    response = session.client.post(url, json={"text": "lost", "validated": True})
+
+    assert response.status_code == 503, response.text
+    word = pstate.page_record.payload.lines[0].words[0]
+    assert (pstate.generation, pstate.revision, word.to_dict()) == before
+
+
+@pytest.mark.integration
+def test_looking_up_a_page_lock_under_one_takes_no_project_lock(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = session.app.state.project_state
+    bad = _track_lock_order(state, monkeypatch)
+
+    # Edit routes rebuild the page payload, which locks the page again.
+    with state.get_page_lock(_PAGE), state.get_page_lock(_PAGE):
+        pass
+
+    assert bad == []
+
+
+def _project_lock_takers_under_a_page_lock() -> list[str]:
+    """``with <page lock>`` blocks, not under the project lock, that call into it."""
+    takers = {"open_labeling_page", "leased_labeling_page", "set_page_state", "ensure_page_model"}
+    found: list[str] = []
+    for path in Path(local_doctr.__file__).parents[2].rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.With):
+                continue
+            held = [ast.unparse(item.context_expr) for item in node.items]
+            if not any("page_lock" in name for name in held) or "mutation_lock" in held[0]:
+                continue
+            found += [
+                f"{path.name}:{call.lineno}"
+                for call in ast.walk(node)
+                if isinstance(call, ast.Call) and ast.unparse(call.func).split(".")[-1] in takers
+            ]
+    return found
+
+
+def test_no_page_lock_block_calls_into_the_project_lock() -> None:
+    assert _project_lock_takers_under_a_page_lock() == []

@@ -52,6 +52,7 @@ from ...core.models import Project
 from ...core.ocr.predictor import PredictorCache
 from ...core.page_lineage import link_previous, mark_superseded, slot_page_id
 from ...core.page_state import (
+    OcrPublish,
     PageImageNotFoundError,
     PageLoadOutcome,
     PagePublishError,
@@ -844,7 +845,7 @@ class LocalDoctrPageLoader:
         # After a successful write, the returned PageLoadOutcome carries
         # the ``page_id`` from the aggregate so callers can stamp it on
         # ``PageState.page_id`` for subsequent event-store mutations.
-        publish: Callable[[], None] | None = None
+        publish: OcrPublish | None = None
         if self.store is not None:
             image_bytes = image_path.read_bytes()
             agg = _ingest_ocr_result(

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
-from ...page_lineage import retag_boundary_op, slot_page_id
+from ...page_lineage import slot_page_id
 from ...persistence.atomic import write_bytes_atomic
 
 if TYPE_CHECKING:
@@ -46,37 +46,41 @@ class PageStart:
     store: LabelerPageStore | None
     pstate: PageState | None
     revision: int
-    indexed_page_id: UUID | None
+    edits: int
+    head: _StoredHead | None
 
     def project_is_loaded(self) -> bool:
         return self.state.loaded_project is self.project
 
-    def _indexed_now(self) -> UUID | None:
+    def head_now(self) -> _StoredHead | None:
+        """The stored page this slot names right now, if any."""
         if self.store is None:
             return None
-        return slot_page_id(self.store, project_id=self.project.project_id, page_index=self.page_index)
+        return _stored_head(self.store, self.project.project_id, self.page_index)
 
     def still_unfilled(self, pstate: PageState | None) -> bool:
         """Commit rule for OCR that only fills a page nobody has loaded."""
         return (
             self.project_is_loaded()
             and (pstate is None or pstate.page_record is None)
-            and self._indexed_now() == self.indexed_page_id
+            and _page_id(self.head_now()) == _page_id(self.head)
         )
 
     def still_unedited(self, pstate: PageState | None) -> bool:
         """Commit rule for a re-OCR: never replace an edit made while it ran.
 
-        The page must be the same ``PageState`` object, because a reload
-        replaces it. ``revision`` only ever grows, so a restore that sets
-        ``generation`` back cannot hide an edit. Another OCR commit is not an
-        edit.
+        A page in memory at the start must be the same ``PageState`` object,
+        because a reload replaces it. ``revision`` only ever grows, so a
+        restore that sets ``generation`` back cannot hide an edit. A page not
+        in memory at the start is judged by its stored copy: it may have been
+        opened, edited and reloaded since. Another OCR commit is not an edit.
         """
-        if not self.project_is_loaded():
+        if not self.project_is_loaded() or self.state.page_edit_count(self.page_index) != self.edits:
             return False
+        untouched = pstate is None or pstate.revision in (0, pstate.ocr_revision)
         if self.pstate is None:
-            # Not loaded at the start: whatever is there now must be untouched.
-            return pstate is None or pstate.revision in (0, pstate.ocr_revision)
+            head = self.head_now()
+            return untouched and (head == self.head or (head is not None and head.from_ocr))
         return (
             pstate is not None
             and pstate is self.pstate
@@ -84,19 +88,53 @@ class PageStart:
         )
 
 
+@dataclass(frozen=True)
+class _StoredHead:
+    page_id: UUID
+    version: int
+    from_ocr: bool
+
+
+def _page_id(head: _StoredHead | None) -> UUID | None:
+    return None if head is None else head.page_id
+
+
+def _stored_head(store: LabelerPageStore, project_id: str, page_index: int) -> _StoredHead | None:
+    from eventsourcing.application import AggregateNotFoundError
+
+    page_id = slot_page_id(store, project_id=project_id, page_index=page_index)
+    if page_id is None:
+        return None
+    try:
+        aggregate = store.get_page(page_id)
+    except AggregateNotFoundError:
+        return None
+    provenance = aggregate.record.provenance
+    head_id = None if provenance is None else provenance.head_id
+    from_ocr = head_id is not None and provenance is not None and provenance.nodes[head_id].source == "ocr"
+    return _StoredHead(page_id, aggregate.version, from_ocr)
+
+
 def snapshot_page(
     state: ProjectState, project: Project, page_index: int, store: LabelerPageStore | None
 ) -> PageStart:
-    """Record the page as it is now."""
-    with state.get_page_lock(page_index), state.mutation_lock:
+    """Record the page as it is now.
+
+    Takes only the project lock: pages are swapped and dropped under it.
+    """
+    with state.mutation_lock:
         pstate = state.get_page_state(page_index)
-        indexed = (
-            None
-            if store is None
-            else slot_page_id(store, project_id=project.project_id, page_index=page_index)
+        head = None if store is None else _stored_head(store, project.project_id, page_index)
+        return PageStart(
+            state=state,
+            project=project,
+            page_index=page_index,
+            store=store,
+            pstate=pstate,
+            revision=0 if pstate is None else pstate.revision,
+            edits=state.page_edit_count(page_index),
+            head=head,
         )
-        revision = 0 if pstate is None else pstate.revision
-        return PageStart(state, project, page_index, store, pstate, revision, indexed)
 
 
 async def finish_in_thread[T](call: Callable[[], T]) -> T:
@@ -136,14 +174,15 @@ class _RotatedImage:
             write_bytes_atomic(self.path, self.original)
 
 
-def _rotate(start: PageStart, path: Path, encode: Callable[[bytes], bytes]) -> _RotatedImage | None:
+def _write_rotated(start: PageStart, image: _RotatedImage) -> RotationResult | None:
+    """Put the rotated image in place, or say why not."""
     with start.state.get_page_lock(start.page_index):
         if not start.project_is_loaded():
-            return None
-        original = path.read_bytes()
-        image = _RotatedImage(path, original, encode(original))
-        write_bytes_atomic(path, image.rotated)
-        return image
+            return "project_changed"
+        if image.path.read_bytes() != image.original:
+            return "edited"
+        write_bytes_atomic(image.path, image.rotated)
+        return None
 
 
 def _persist_rotation(start: PageStart, page_id: UUID | None, degrees: int, source: str) -> None:
@@ -152,7 +191,6 @@ def _persist_rotation(start: PageStart, page_id: UUID | None, degrees: int, sour
         return
     try:
         aggregate = start.store.get_page(page_id)
-        _ = retag_boundary_op(aggregate, "rotate")
         aggregate.rotation_updated(degrees=degrees, source=source)
         start.store.save_page(aggregate)
     except Exception as exc:  # pragma: no cover - defensive
@@ -179,9 +217,13 @@ async def rotate_and_commit(
     from ..publication import job_change_broker
     from .reload_ocr import _finalize_reocr_outcome
 
-    image = await finish_in_thread(partial(_rotate, start, path, encode))
-    if image is None:
-        return "project_changed"
+    # Encoding writes nothing, so a cancel during it needs no restore.
+    original = path.read_bytes()
+    image = _RotatedImage(path, original, await finish_in_thread(partial(encode, original)))
+    refused = _write_rotated(start, image)
+    if refused is not None:
+        return refused
+    # No await between that write and the ``try`` that restores it.
     state = start.state
     outcome = None
     try:
@@ -200,6 +242,7 @@ async def rotate_and_commit(
             expected_project_id=start.project.project_id,
             change_broker=job_change_broker(runner),
             commit_if=unchanged,
+            boundary_op="rotate",
         )
     except BaseException:
         with state.get_page_lock(start.page_index):

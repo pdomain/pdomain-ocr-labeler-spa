@@ -863,7 +863,7 @@ def _prefetch_with_publication(
             outcome = loader.load_labeled(page_index) or loader.load_cached(page_index)
             if outcome is None:
                 outcome = loader.run_ocr(page_index)
-        with broker.lock, state.get_page_lock(page_index), state.mutation_lock:
+        with broker.lock, state.mutation_lock:
             if state.loaded_project is not expected_project:
                 return
             _ = _finalize_reocr_outcome(

@@ -240,7 +240,7 @@ def _freeze_selected_page(
 
     assert isinstance(ref, ExportPageRef)
     assert isinstance(project, Project)
-    with project_state.get_page_lock(ref.page_index):
+    with project_state.mutation_lock, project_state.get_page_lock(ref.page_index):
         page = load_export_page(ref, target_store)
         if page is None or not _page_is_validated(page):
             return JSONResponse(
