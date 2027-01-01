@@ -601,3 +601,14 @@ frontend-lint-check:
     if [[ "${PDOMAIN_FRONTEND_INSTALLED:-}" != 1 ]]; then just --quiet frontend-install; fi
     export PDOMAIN_FRONTEND_INSTALLED=1
     just --quiet _pnpm exec eslint . --max-warnings 0
+
+# Audit tests for structural smells and speed hazards.
+test-audit *args:
+    #!/bin/sh
+    set -eu
+    command -v audit-tests >/dev/null 2>&1 || {
+        printf '%s\n' 'audit-tests not found on PATH; install agent-practice-builds' >&2
+        exit 1
+    }
+    if [ "$#" -eq 0 ]; then set -- tests; fi
+    exec audit-tests "$@"
