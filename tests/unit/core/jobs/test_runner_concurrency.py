@@ -23,14 +23,18 @@ from pdomain_ocr_labeler_spa.core.jobs.runner import Job, JobRunner, JobStatus
 class _ConcurrencyTracker:
     """Records the peak number of simultaneous in-flight ``handler`` calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, expected_concurrent: int = 1) -> None:
         self.current = 0
         self.peak = 0
+        self._barrier = asyncio.Barrier(expected_concurrent)
 
     async def handler(self, runner: JobRunner, job: Job) -> None:
+        del runner, job
         self.current += 1
         self.peak = max(self.peak, self.current)
-        await asyncio.sleep(0.05)
+        # Synchronize at the barrier (or yield one event-loop turn when expected_concurrent == 1)
+        # so any concurrent admission is observed deterministically without wall-clock sleeps.
+        await asyncio.wait_for(self._barrier.wait(), timeout=2.0)
         self.current -= 1
 
 
@@ -85,7 +89,7 @@ async def test_reload_ocr_jobs_capped_at_max_concurrent(monkeypatch: pytest.Monk
 
 @pytest.mark.asyncio
 async def test_save_project_jobs_run_unbounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    tracker = _ConcurrencyTracker()
+    tracker = _ConcurrencyTracker(expected_concurrent=3)
     monkeypatch.setitem(runner_module._HANDLERS, "save_project", tracker.handler)
 
     job_runner = JobRunner(JobEventBroker(), max_concurrent_ocr_jobs=1)
@@ -99,7 +103,7 @@ async def test_save_project_jobs_run_unbounded(monkeypatch: pytest.MonkeyPatch) 
 @pytest.mark.asyncio
 async def test_max_concurrent_ocr_jobs_disabled_when_non_positive(monkeypatch: pytest.MonkeyPatch) -> None:
     """``<= 0`` disables the cap — reload_ocr jobs then run unbounded too."""
-    tracker = _ConcurrencyTracker()
+    tracker = _ConcurrencyTracker(expected_concurrent=3)
     monkeypatch.setitem(runner_module._HANDLERS, "reload_ocr", tracker.handler)
 
     job_runner = JobRunner(JobEventBroker(), max_concurrent_ocr_jobs=0)

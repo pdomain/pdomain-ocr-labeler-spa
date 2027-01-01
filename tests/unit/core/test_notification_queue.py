@@ -110,6 +110,14 @@ def test_dismiss_unknown_id_returns_false() -> None:
 # ── subscribe() — async generator ────────────────────────────────────────────
 
 
+async def _yield_turn() -> None:
+    """Yield one event-loop turn without a wall-clock sleep."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(fut.set_result, None)
+    await fut
+
+
 @pytest.mark.asyncio
 async def test_subscribe_yields_snapshot_then_live() -> None:
     """A late subscriber sees buffered notifications first, then new ones."""
@@ -118,16 +126,18 @@ async def test_subscribe_yields_snapshot_then_live() -> None:
     q.queue(NotificationKind.INFO, "buffered-2")
 
     received: list[str] = []
+    snapshot_drained = asyncio.Event()
 
     async def consume() -> None:
         async for notif in q.subscribe():
             received.append(notif.message)
+            if len(received) == 2:
+                snapshot_drained.set()
             if len(received) == 3:
                 break
 
     task = asyncio.create_task(consume())
-    # Give the task a chance to drain the snapshot.
-    await asyncio.sleep(0)
+    await asyncio.wait_for(snapshot_drained.wait(), timeout=1.0)
     q.queue(NotificationKind.INFO, "live-3")
     await asyncio.wait_for(task, timeout=1.0)
     assert received == ["buffered-1", "buffered-2", "live-3"]
@@ -147,7 +157,8 @@ async def test_subscribe_multiple_subscribers_all_receive() -> None:
 
     task_a = asyncio.create_task(consume(received_a))
     task_b = asyncio.create_task(consume(received_b))
-    await asyncio.sleep(0)
+    while len(q._queues) < 2:
+        await _yield_turn()
 
     q.queue(NotificationKind.POSITIVE, "broadcast")
 
@@ -169,7 +180,8 @@ async def test_close_signals_all_subscribers() -> None:
             messages.append(notif.message)
 
     task = asyncio.create_task(consume())
-    await asyncio.sleep(0)
+    while not q._queues:
+        await _yield_turn()
     await q.close()
     await asyncio.wait_for(task, timeout=1.0)
     # No messages queued — subscriber just stopped cleanly.

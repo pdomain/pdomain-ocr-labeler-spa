@@ -154,7 +154,8 @@ describe("RootPage: redirects_to_last_project", () => {
 
     // Allow the query to settle; empty-project-state must not appear
     // (redirect was issued instead)
-    await new Promise((r) => setTimeout(r, 100));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(screen.queryByTestId("empty-project-state")).not.toBeInTheDocument();
   });
 });

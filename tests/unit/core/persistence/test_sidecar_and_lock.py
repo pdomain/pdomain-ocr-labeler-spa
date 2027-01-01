@@ -101,19 +101,31 @@ def test_write_project_json_creates_parent_if_missing(tmp_path: Path) -> None:
 async def test_lock_manager_acquires_for_project() -> None:
     mgr = ProjectLockManager()
     results = []
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
 
-    async def task(name: str) -> None:
+    async def task_a() -> None:
         async with mgr.lock_for("proj"):
-            results.append(f"enter:{name}")
-            await asyncio.sleep(0)
-            results.append(f"exit:{name}")
+            results.append("enter:a")
+            first_entered.set()
+            await release_first.wait()
+            results.append("exit:a")
 
-    await asyncio.gather(task("a"), task("b"))
-    # Interleaving not allowed: exit:a must precede enter:b (or vice versa).
-    assert results in [
-        ["enter:a", "exit:a", "enter:b", "exit:b"],
-        ["enter:b", "exit:b", "enter:a", "exit:a"],
-    ]
+    async def task_b() -> None:
+        await first_entered.wait()
+        waiter = asyncio.create_task(_acquire_b())
+        # Release a only after b is scheduled; if the lock didn't serialize, b could enter early.
+        release_first.set()
+        await waiter
+
+    async def _acquire_b() -> None:
+        async with mgr.lock_for("proj"):
+            results.append("enter:b")
+            results.append("exit:b")
+
+    await asyncio.gather(task_a(), task_b())
+    # Interleaving not allowed: exit:a must precede enter:b.
+    assert results == ["enter:a", "exit:a", "enter:b", "exit:b"]
 
 
 @pytest.mark.asyncio
@@ -121,17 +133,18 @@ async def test_lock_manager_different_projects_dont_block() -> None:
     """Locks for different project_ids must be independent."""
     mgr = ProjectLockManager()
     results = []
+    both_entered = asyncio.Barrier(2)
 
     async def task(pid: str) -> None:
         async with mgr.lock_for(pid):
             results.append(f"enter:{pid}")
-            await asyncio.sleep(0.01)
+            # Both tasks must hold their distinct project locks simultaneously.
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
             results.append(f"exit:{pid}")
 
     await asyncio.gather(task("proj_a"), task("proj_b"))
-    # Both should have "entered" before any "exit" (interleaved — independent).
-    assert "enter:proj_a" in results
-    assert "enter:proj_b" in results
+    assert results[:2] in [["enter:proj_a", "enter:proj_b"], ["enter:proj_b", "enter:proj_a"]]
+    assert set(results[2:]) == {"exit:proj_a", "exit:proj_b"}
 
 
 def test_lock_manager_is_locked_false_when_not_acquired() -> None:
@@ -220,4 +233,6 @@ def test_release_pidfile_does_not_remove_other_pid(tmp_path: Path) -> None:
 
 def test_release_pidfile_harmless_when_missing(tmp_path: Path) -> None:
     """release_pidfile must not raise when the file is absent."""
+    assert not pidfile_path(tmp_path).exists()
     release_pidfile(tmp_path)  # no exception
+    assert not pidfile_path(tmp_path).exists()

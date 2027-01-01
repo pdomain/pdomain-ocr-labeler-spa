@@ -11,6 +11,26 @@ from pdomain_ocr_labeler_spa.core.jobs.events import JobEventBroker
 from pdomain_ocr_labeler_spa.core.jobs.runner import JobRunner, JobStatus, to_public_job
 
 
+async def _wait_job_terminal(broker: JobEventBroker, runner: JobRunner, job_id: str, timeout: float = 5.0):
+    queue = await broker.listen(job_id)
+    try:
+        async with asyncio.timeout(timeout):
+            job = runner.get_job(job_id)
+            assert job is not None
+            if job.status in {JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED}:
+                return job
+            async for _event in broker.drain(queue):
+                job = runner.get_job(job_id)
+                assert job is not None
+                if job.status in {JobStatus.COMPLETE, JobStatus.ERROR, JobStatus.CANCELLED}:
+                    return job
+            job = runner.get_job(job_id)
+            assert job is not None
+            return job
+    finally:
+        await broker.unlisten(job_id, queue)
+
+
 async def test_terminal_prep_job_preserves_source_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -26,19 +46,15 @@ sys.exit(2)
 """)
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
-    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    broker = JobEventBroker()
+    runner = JobRunner(broker, context={"source_data": bridge})
     job_id = runner.submit_idempotent(
         "prepare_pgdp", request_id="prep", payload={"project_id": "p", "page_keys": ["01.png"]}
     )
     background = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(3):
-            while True:
-                job = runner.get_job(job_id)
-                assert job is not None
-                if job.status == JobStatus.ERROR:
-                    break
-                await asyncio.sleep(0.01)
+        job = await _wait_job_terminal(broker, runner, job_id, timeout=3.0)
+        assert job.status == JobStatus.ERROR
         result = to_public_job(job).result
         assert result is not None
         assert "source_error" in result
@@ -84,7 +100,8 @@ print(json.dumps({
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
-    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    broker = JobEventBroker()
+    runner = JobRunner(broker, context={"source_data": bridge})
     page_keys = [f"{idx:04d}.png" for idx in range(250)]
     job_id = runner.submit_idempotent(
         "prepare_pgdp",
@@ -94,13 +111,7 @@ print(json.dumps({
     )
     background = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(5):
-            while True:
-                job = runner.get_job(job_id)
-                assert job is not None
-                if job.status in {JobStatus.COMPLETE, JobStatus.ERROR}:
-                    break
-                await asyncio.sleep(0.01)
+        job = await _wait_job_terminal(broker, runner, job_id, timeout=5.0)
         assert job.status == JobStatus.COMPLETE, job.error_message
         assert job.result["page_keys"] == page_keys
     finally:
@@ -153,7 +164,8 @@ elif req["command"] == "prepare":
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
-    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    broker = JobEventBroker()
+    runner = JobRunner(broker, context={"source_data": bridge})
     job_id = runner.submit_idempotent(
         "prepare_pgdp",
         request_id="prep-all",
@@ -162,13 +174,7 @@ elif req["command"] == "prepare":
     )
     background = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(5):
-            while True:
-                job = runner.get_job(job_id)
-                assert job is not None
-                if job.status in {JobStatus.COMPLETE, JobStatus.ERROR}:
-                    break
-                await asyncio.sleep(0.01)
+        job = await _wait_job_terminal(broker, runner, job_id, timeout=5.0)
         assert job.status == JobStatus.COMPLETE, job.error_message
         assert len(job.result["page_keys"]) == 250
         assert job.result["page_keys"][0] == "0000.png"
@@ -199,7 +205,8 @@ print(json.dumps({
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
-    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    broker = JobEventBroker()
+    runner = JobRunner(broker, context={"source_data": bridge})
     job_id = runner.submit_idempotent(
         "prepare_pgdp",
         request_id="prep-stall",
@@ -208,13 +215,8 @@ print(json.dumps({
     )
     background = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(5):
-            while True:
-                job = runner.get_job(job_id)
-                assert job is not None
-                if job.status == JobStatus.ERROR:
-                    break
-                await asyncio.sleep(0.01)
+        job = await _wait_job_terminal(broker, runner, job_id, timeout=5.0)
+        assert job.status == JobStatus.ERROR
         result = to_public_job(job).result
         assert result is not None
         assert result["source_error"]["error"] == "source_protocol_error"
@@ -244,7 +246,8 @@ print(json.dumps({
     )
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     bridge = SourceDataBridge(python=Path(sys.executable), corpus_root=tmp_path, output_root=tmp_path)
-    runner = JobRunner(JobEventBroker(), context={"source_data": bridge})
+    broker = JobEventBroker()
+    runner = JobRunner(broker, context={"source_data": bridge})
     job_id = runner.submit_idempotent(
         "prepare_pgdp",
         request_id="prep-empty-batch",
@@ -253,13 +256,8 @@ print(json.dumps({
     )
     background = asyncio.create_task(runner.run_forever())
     try:
-        async with asyncio.timeout(5):
-            while True:
-                job = runner.get_job(job_id)
-                assert job is not None
-                if job.status == JobStatus.ERROR:
-                    break
-                await asyncio.sleep(0.01)
+        job = await _wait_job_terminal(broker, runner, job_id, timeout=5.0)
+        assert job.status == JobStatus.ERROR
         result = to_public_job(job).result
         assert result is not None
         assert result["source_error"]["error"] == "source_protocol_error"

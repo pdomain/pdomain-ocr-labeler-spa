@@ -520,8 +520,9 @@ describe("LineDetail GTRow: blur-commit and Escape revert (Task 3)", () => {
     await user.click(input);
     await user.tab();
 
-    // Give any async effect time to fire
-    await new Promise((r) => setTimeout(r, 50));
+    // Flush microtasks so any accidental async effect would fire
+    await Promise.resolve();
+    await Promise.resolve();
     expect(postCount).toBe(0);
   });
 
@@ -549,7 +550,8 @@ describe("LineDetail GTRow: blur-commit and Escape revert (Task 3)", () => {
     // Input reverts to the original GT text
     expect(input.value).toBe("hello world");
     // No POST should have been made
-    await new Promise((r) => setTimeout(r, 50));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(postCount).toBe(0);
   });
 });

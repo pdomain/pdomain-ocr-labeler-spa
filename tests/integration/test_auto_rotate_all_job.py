@@ -13,7 +13,6 @@ These tests inject a stub ``ocr_fn`` via ``runner.context["auto_rotate_ocr_fn"]`
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -30,6 +29,11 @@ from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from pdomain_ocr_labeler_spa.core.project_state import PageState, ProjectState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.integration.conftest import (
+    BrokerEventRecorder,
+    wait_for_terminal,
+    wrap_broker_publish,
+)
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -70,23 +74,8 @@ def _make_fake_page() -> Any:
     return Page.from_dict(page_dict)
 
 
-def _wrap_broker_publish(broker: Any, sink: list[dict[str, Any]]) -> None:
-    original = broker.publish
-
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append({"job_id": job_id, **event})
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
-
-
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wrap_broker_publish = wrap_broker_publish
+_wait_for_terminal = wait_for_terminal
 
 
 def _seed_page_in_store(
@@ -199,7 +188,7 @@ def test_auto_rotate_rotates_sideways_page(tmp_path: Path, projects_root_two_pag
     """A page whose detect_best_rotation returns 90° ≥ threshold gets rotated."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root_two_pages)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -275,7 +264,7 @@ def test_auto_rotate_all_passes_the_prior_confirmed_kind_to_run_ocr(
 
     settings = _make_settings(tmp_path, source_projects_root=projects_root_two_pages)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -322,7 +311,7 @@ def test_auto_rotate_skips_manual_pages_by_default(tmp_path: Path, projects_root
     """Pages with rotation_source='manual' are skipped when overwrite_manual=False."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root_two_pages)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]

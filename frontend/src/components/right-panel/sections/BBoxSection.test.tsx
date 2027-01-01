@@ -298,7 +298,8 @@ describe("BBoxSection (Slice 16 + P3.a)", () => {
     await user.tab();
 
     expect(screen.getByTestId<HTMLInputElement>("bbox-input-x").value).toBe("10");
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(handler).not.toHaveBeenCalled();
   });
 

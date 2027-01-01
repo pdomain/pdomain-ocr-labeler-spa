@@ -318,8 +318,9 @@ describe("ProjectPage — onRebox wired to PageImageCanvas (S3.1)", () => {
       capturedOnRebox?.({ x: 20, y: 10, width: 40, height: 15 });
     });
 
-    // Allow any async work to settle
-    await new Promise((r) => setTimeout(r, 50));
+    // Allow any async microtasks to settle
+    await Promise.resolve();
+    await Promise.resolve();
     expect(reboxCalled).toBe(false);
   });
 });

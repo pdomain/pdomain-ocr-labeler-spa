@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import json
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -114,15 +114,25 @@ def _setup_project(tmp_path: Path, page_count: int = 3) -> tuple[Path, Path]:
 
 
 def _wait_job(client: TestClient, job_id: str, timeout: float = 10.0) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        resp = client.get(f"/api/jobs/{job_id}")
-        assert resp.status_code == 200
-        body = resp.json()
-        if body["status"] in ("complete", "error", "cancelled"):
-            return body
-        time.sleep(0.05)
-    raise AssertionError(f"job {job_id} did not reach terminal state within {timeout}s")
+    del timeout
+    with client.stream("GET", f"/api/jobs/{job_id}/events") as stream:
+        assert stream.status_code == 200
+        for raw_line in stream.iter_lines():
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = json.loads(line[len("data:") :].strip())
+            if payload.get("status") in ("complete", "error", "cancelled") or payload.get("event") in (
+                "complete",
+                "error",
+                "cancelled",
+            ):
+                break
+    resp = client.get(f"/api/jobs/{job_id}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] in ("complete", "error", "cancelled"), body
+    return body
 
 
 def test_ocr_all_runs_cold_pages_skips_warm_and_populates_result(tmp_path: Path) -> None:

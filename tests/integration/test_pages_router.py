@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.conftest import NoOpPageLoader
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -53,6 +54,7 @@ def loaded_client(tmp_path: Path, projects_root: Path) -> Iterator[TestClient]:
     """TestClient with a project already loaded."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
     with TestClient(app) as c:
         resp = c.post(
             "/api/projects/load",
@@ -174,6 +176,7 @@ def test_post_load_page_does_not_return_503_without_explicit_loader(
     ``tests/unit/api/test_save_load.py`` and
     ``tests/unit/api/test_b1_b3_f1.py``.
     """
+    loaded_client.app.state.job_runner.context.pop("page_loader", None)  # type: ignore[attr-defined]
     resp = loaded_client.post("/api/projects/book1/pages/0/load", json={})
     # The 503 page_loader_not_wired path has been removed.
     assert resp.status_code != 503, "503 page_loader_not_wired should not occur after B3 fix"
@@ -209,6 +212,7 @@ def test_reload_ocr_sse_reaches_terminal_complete(tmp_path: Path, projects_root:
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
     with TestClient(app) as c:
         load_resp = c.post(
             "/api/projects/load",
@@ -458,6 +462,7 @@ def test_get_page_returns_200_with_empty_line_matches_when_ocr_stub(
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
     with TestClient(app) as c:
         c.post("/api/projects/load", json={"project_root": str(projects_root / "book1")})
         resp = c.get("/api/projects/book1/pages/0")

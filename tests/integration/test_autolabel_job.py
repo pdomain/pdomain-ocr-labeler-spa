@@ -53,7 +53,10 @@ class _FakeVisionRunner:
         self.requests.append(request)
         if self._on_call is not None:
             self._on_call.set()
-            await asyncio.sleep(0)
+            loop = asyncio.get_running_loop()
+            turn: asyncio.Future[None] = loop.create_future()
+            loop.call_soon(turn.set_result, None)
+            await turn
 
         page_idx = request.page_idx
         header_bbox = NormalizedBBox(0.3, 0.02, 0.7, 0.06)
@@ -99,18 +102,34 @@ def _make_project(tmp_path: Path, page_count: int = 3) -> tuple[ProjectState, Pa
     return state, project_dir
 
 
-async def _run_job_to_completion(runner: JobRunner, job_id: str) -> None:
-    task = asyncio.create_task(runner.run_forever())
+async def _wait_job_terminal(runner: JobRunner, job_id: str, timeout: float = 5.0) -> None:
+    broker = runner._broker
+    q = await broker.listen(job_id)
     try:
-        for _ in range(200):
+        async with asyncio.timeout(timeout):
             job = runner.get_job(job_id)
             if job is not None and job.status in (
                 JobStatus.COMPLETE,
                 JobStatus.ERROR,
                 JobStatus.CANCELLED,
             ):
-                break
-            await asyncio.sleep(0.01)
+                return
+            async for _event in broker.drain(q):
+                job = runner.get_job(job_id)
+                if job is not None and job.status in (
+                    JobStatus.COMPLETE,
+                    JobStatus.ERROR,
+                    JobStatus.CANCELLED,
+                ):
+                    return
+    finally:
+        await broker.unlisten(job_id, q)
+
+
+async def _run_job_to_completion(runner: JobRunner, job_id: str) -> None:
+    task = asyncio.create_task(runner.run_forever())
+    try:
+        await _wait_job_terminal(runner, job_id)
     finally:
         await runner.stop()
         task.cancel()
@@ -232,11 +251,7 @@ async def test_autolabel_cancellation_and_resume(tmp_path: Path) -> None:
         await asyncio.wait_for(first_call_event.wait(), timeout=2.0)
         # Cancel after page 0 starts; page 0 completes and appends, remaining pages stop.
         await job_runner.request_cancel(job1_id)
-        for _ in range(100):
-            cur = job_runner.get_job(job1_id)
-            if cur is not None and cur.status in (JobStatus.COMPLETE, JobStatus.CANCELLED):
-                break
-            await asyncio.sleep(0.01)
+        await _wait_job_terminal(job_runner, job1_id)
     finally:
         await job_runner.stop()
         runner_task.cancel()

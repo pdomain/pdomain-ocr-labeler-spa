@@ -186,17 +186,21 @@ def test_prefetch_swallows_loader_errors(tmp_path: Path) -> None:
 
     project_state: ProjectState = app.state.project_state
     runner = app.state.job_runner
+    attempted: list[int] = []
 
     class _BoomLoader:
         def run_ocr(
             self, page_index: int, *, edited_image_bytes: bytes | None = None, page_kind: object | None = None
         ) -> PageLoadOutcome:
+            attempted.append(page_index)
             raise RuntimeError("boom")
 
         def load_labeled(self, page_index: int) -> PageLoadOutcome | None:
+            attempted.append(page_index)
             raise RuntimeError("boom")
 
         def load_cached(self, page_index: int) -> PageLoadOutcome | None:
+            attempted.append(page_index)
             raise RuntimeError("boom")
 
     runner.context["page_loader"] = _BoomLoader()
@@ -212,8 +216,11 @@ def test_prefetch_swallows_loader_errors(tmp_path: Path) -> None:
     )
     project_state.set_loaded_project(project)
 
-    # Must not raise.
+    # Must not raise, must attempt adjacent pages, and must leave them uncached.
     _prefetch_adjacent_pages(project_state, runner, settings, current_index=0)
+    assert set(attempted) == {1, 2}
+    assert project_state.get_page_state(1) is None
+    assert project_state.get_page_state(2) is None
 
 
 def test_prefetch_silently_exits_when_no_project(tmp_path: Path) -> None:
@@ -247,8 +254,11 @@ def projects_root(tmp_path: Path) -> Path:
 
 def test_get_page_schedules_prefetch_by_default(tmp_path: Path, projects_root: Path) -> None:
     """GET /pages/0 schedules _prefetch_adjacent_pages when no_prefetch=False."""
+    from tests.conftest import NoOpPageLoader
+
     settings = _make_settings(tmp_path, source_projects_root=projects_root, no_prefetch=False)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
 
     with patch("pdomain_ocr_labeler_spa.api.pages._prefetch_adjacent_pages") as mock_prefetch:
         with TestClient(app) as c:
@@ -266,8 +276,11 @@ def test_get_page_schedules_prefetch_by_default(tmp_path: Path, projects_root: P
 
 def test_get_page_suppresses_prefetch_when_no_prefetch_true(tmp_path: Path, projects_root: Path) -> None:
     """GET /pages/0 does NOT schedule prefetch when no_prefetch=True."""
+    from tests.conftest import NoOpPageLoader
+
     settings = _make_settings(tmp_path, source_projects_root=projects_root, no_prefetch=True)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
 
     with patch("pdomain_ocr_labeler_spa.api.pages._prefetch_adjacent_pages") as mock_prefetch:
         with TestClient(app) as c:

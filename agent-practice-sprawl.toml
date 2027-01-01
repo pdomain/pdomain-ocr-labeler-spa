@@ -60,7 +60,7 @@ consumers = []
 [[module]]
 name = "tests.pdomain_ocr_labeler_spa.api"
 paths = []
-tests = ["tests/unit/api/**", "tests/integration/test_automation_runtime.py", "tests/unit/test_env_js.py", "tests/unit/test_healthz.py"]
+tests = ["tests/unit/api/**", "tests/perf/**", "tests/integration/test_automation_runtime.py", "tests/unit/test_env_js.py", "tests/unit/test_healthz.py"]
 budget_lines = 6553
 reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%, capped at 2000 lines. Owner to review."
 owns = "Tests the pdomain_ocr_labeler_spa.api module."
@@ -164,3 +164,9 @@ name = "unassigned"
 paths = []
 budget_lines = 107
 reason = "Set by agent-practice-sprawl init 2026-12-03: current size plus 15%. Owner to review."
+
+[[perf]]
+name = "page-get-cache-work"
+kind = "count"
+command = ["uv", "run", "python", "-B", "-m", "tests.perf.page_load_work"]
+reason = "GET /api/projects/{id}/pages/{idx} caches page loads and image-drift SHA-256 hashes per page"

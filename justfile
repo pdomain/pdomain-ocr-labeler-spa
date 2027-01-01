@@ -500,6 +500,7 @@ ci: _wait-cpu
     agent-practice-docs check --strict
     # agent-practice-sprawl takes variadic arguments, so it must not share a line with other recipes.
     just --quiet agent-practice-sprawl --strict
+    agent-practice-sprawl perf --no-update
 
 # Same full gate as ci.
 check: _wait-cpu

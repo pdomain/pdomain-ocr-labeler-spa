@@ -151,18 +151,21 @@ async def test_stream_events_pushed_appear_in_subscribe(tmp_path: Path) -> None:
     n2 = nq.queue(NotificationKind.POSITIVE, "event-two")
 
     # Collect snapshot + one live event, then stop.
+    import asyncio
+
     received: list[Notification] = []
+    snapshot_drained = asyncio.Event()
 
     async def _consume() -> None:
         async for notif in nq.subscribe():
             received.append(notif)
+            if len(received) == 2:
+                snapshot_drained.set()
             if len(received) >= 3:
                 break
 
-    import asyncio
-
     task = asyncio.create_task(_consume())
-    await asyncio.sleep(0)  # let snapshot drain
+    await asyncio.wait_for(snapshot_drained.wait(), timeout=2.0)
 
     # Push a live event.
     n3 = nq.queue(NotificationKind.INFO, "live-three")

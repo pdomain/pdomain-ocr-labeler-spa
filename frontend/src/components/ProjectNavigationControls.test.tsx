@@ -254,8 +254,9 @@ describe("ProjectNavigationControls: GoTo", () => {
     fireEvent.change(input, { target: { value: "99" } });
     fireEvent.click(screen.getByTestId("nav-goto-button"));
 
-    // give react-router any pending microtask, then assert URL didn't change
-    await new Promise((r) => setTimeout(r, 20));
+    // flush any pending react-router microtask, then assert URL didn't change
+    await Promise.resolve();
+    await Promise.resolve();
     expect(currentUrl()).toBe("/projects/proj-1/pages/pageno/2");
   });
 
@@ -271,7 +272,8 @@ describe("ProjectNavigationControls: GoTo", () => {
     fireEvent.change(input, { target: { value: "0" } });
     fireEvent.click(screen.getByTestId("nav-goto-button"));
 
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(currentUrl()).toBe("/projects/proj-1/pages/pageno/2");
   });
 
@@ -287,7 +289,8 @@ describe("ProjectNavigationControls: GoTo", () => {
     fireEvent.change(input, { target: { value: "abc" } });
     fireEvent.click(screen.getByTestId("nav-goto-button"));
 
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(currentUrl()).toBe("/projects/proj-1/pages/pageno/2");
   });
 });

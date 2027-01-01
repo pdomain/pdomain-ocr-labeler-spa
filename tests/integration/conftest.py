@@ -2,11 +2,56 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import pytest
+
+
+class BrokerEventRecorder(list[dict[str, Any]]):
+    """Thread-safe list of published job events with condition-based waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cond = threading.Condition()
+
+    def record(self, event: dict[str, Any]) -> None:
+        with self._cond:
+            self.append(event)
+            self._cond.notify_all()
+
+    def wait_terminal(self, *, timeout: float = 5.0) -> None:
+        with self._cond:
+            ok = self._cond.wait_for(
+                lambda: any(e.get("event") in ("complete", "error", "cancelled") for e in self),
+                timeout=timeout,
+            )
+        if not ok:
+            raise AssertionError(f"no terminal event after {timeout}s; events={list(self)}")
+
+
+def wrap_broker_publish(
+    broker: Any,
+    sink: BrokerEventRecorder,
+    *,
+    include_job_id: bool = True,
+) -> None:
+    """Wrap ``broker.publish`` so events notify ``sink`` without polling sleeps."""
+    original = broker.publish
+
+    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
+        entry = {"job_id": job_id, **event} if include_job_id else dict(event)
+        sink.record(entry)
+        await original(job_id, event)
+
+    broker.publish = recording_publish
+
+
+def wait_for_terminal(events: BrokerEventRecorder, *, timeout: float = 5.0) -> None:
+    """Block on the recorder's condition until a terminal job event arrives."""
+    events.wait_terminal(timeout=timeout)
 
 
 @pytest.fixture(scope="session")

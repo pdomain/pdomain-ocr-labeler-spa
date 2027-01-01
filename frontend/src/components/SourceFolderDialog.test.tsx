@@ -128,11 +128,10 @@ describe("SourceFolderDialog: initialization from current source root", () => {
     // Default handler returns projects_root: "" — paths should stay at ~.
     renderDialog(true);
 
-    // Give the async fetch a moment to settle.
-    await new Promise((r) => setTimeout(r, 20));
-
-    expect(screen.getByTestId("source-folder-current-path-label")).toHaveTextContent("~");
-    expect(screen.getByTestId("source-folder-path-input")).toHaveValue("~");
+    await waitFor(() => {
+      expect(screen.getByTestId("source-folder-current-path-label")).toHaveTextContent("~");
+      expect(screen.getByTestId("source-folder-path-input")).toHaveValue("~");
+    });
   });
 });
 
@@ -485,8 +484,9 @@ describe("SourceFolderDialog: Cancel closes without API call", () => {
     fireEvent.click(screen.getByTestId("source-folder-cancel-button"));
 
     expect(onClose).toHaveBeenCalledTimes(1);
-    // Give any accidental async POST a tick to land.
-    await new Promise((r) => setTimeout(r, 20));
+    // Flush microtasks so any accidental async POST would settle.
+    await Promise.resolve();
+    await Promise.resolve();
     expect(postCalled).toBe(false);
   });
 

@@ -557,7 +557,8 @@ describe("useRegionReviewHotkeys: one decision at a time", () => {
     await waitFor(() => expect(acceptCount).toBe(1));
 
     pressKey("enter");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(acceptCount).toBe(1);
     resolveFirst();
@@ -586,7 +587,8 @@ describe("useRegionReviewHotkeys: one decision at a time", () => {
     await waitFor(() => expect(requestCount).toBe(1));
 
     pressKey("x");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(requestCount).toBe(1);
     resolveAccept();
@@ -661,7 +663,8 @@ describe("useRegionReviewHotkeys: the selection must still be on the current pag
     renderHotkeys(PAGE);
 
     pressKey("enter");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(acceptCount).toBe(0);
   });
@@ -678,7 +681,8 @@ describe("useRegionReviewHotkeys: the selection must still be on the current pag
     renderHotkeys(PAGE);
 
     pressKey("x");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(rejectCount).toBe(0);
   });
@@ -707,7 +711,8 @@ describe("useRegionReviewHotkeys: the selection must still be on the current pag
     renderHotkeys(page);
 
     pressKey("enter");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(acceptCount).toBe(0);
   });

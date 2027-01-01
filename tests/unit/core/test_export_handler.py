@@ -198,8 +198,14 @@ async def test_handle_export_no_pages_completes(tmp_path: Path) -> None:
         created_at=datetime.now(UTC),
     )
     runner._jobs["j1"] = job
-    # No labeled files exist — should complete without error.
+    # No labeled files exist — should complete without error and export zero words.
     await handle_export(runner, job)
+    updated = runner.get_job("j1")
+    assert updated is not None
+    assert updated.progress_total == 0
+    assert updated.message == "Exported 0 pages"
+    assert updated.result["words_exported_detection"] == 0
+    assert updated.result["words_exported_recognition"] == 0
 
 
 @pytest.mark.asyncio

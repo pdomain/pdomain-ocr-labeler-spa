@@ -19,7 +19,6 @@ the rotate handler can subsequently call ``rotation_updated`` on the aggregate.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -32,12 +31,12 @@ from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.adapters.ocr.local_doctr import _ingest_ocr_result
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs import JobEventBroker
 from pdomain_ocr_labeler_spa.core.models import Project
 from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from pdomain_ocr_labeler_spa.core.project_state import ProjectState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.integration.conftest import BrokerEventRecorder, wait_for_terminal, wrap_broker_publish
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -163,36 +162,19 @@ class _FakePageLoaderWithIngest:
         return None
 
 
-def _wrap_broker_publish(broker: JobEventBroker, sink: list[dict[str, Any]]) -> None:
-    """Patch ``broker.publish`` to append every event to ``sink``."""
-    original = broker.publish
-
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append({"job_id": job_id, **event})
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
-
-
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 10.0) -> None:
-    """Spin until a terminal event lands in ``events``."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wrap_broker_publish = wrap_broker_publish
+_wait_for_terminal = wait_for_terminal
 
 
 @pytest.fixture
 def loaded_client_with_loader(
     tmp_path: Path, projects_root: Path
-) -> Iterator[tuple[TestClient, _FakePageLoader, list[dict[str, Any]], Path]]:
+) -> Iterator[tuple[TestClient, _FakePageLoader, BrokerEventRecorder, Path]]:
     """Loaded project + simple fake page_loader + broker event recorder + image path."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader()
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
     image_path = projects_root / "book1" / "001.png"
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -258,7 +240,7 @@ def test_rotate_updates_rotation_degrees_in_aggregate(tmp_path: Path, projects_r
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -331,7 +313,7 @@ def test_rotate_keeps_a_confirmed_kind_in_stored_content(tmp_path: Path, project
 
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -397,7 +379,7 @@ def test_rotate_recheck_saves_a_confirm_that_landed_during_ocr(tmp_path: Path, p
 
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -584,7 +566,7 @@ def test_rotate_ccw_persists_normalised_rotation_degrees(
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]

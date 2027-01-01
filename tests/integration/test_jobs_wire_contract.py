@@ -12,7 +12,6 @@ assert every wire frame — REST and SSE, for ``running``/``complete``/
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 from typing import Any
 
@@ -20,10 +19,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs import JobEventBroker
 from pdomain_ocr_labeler_spa.core.models import Job as PublicJob
 from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.integration.conftest import BrokerEventRecorder, wait_for_terminal, wrap_broker_publish
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -75,23 +74,11 @@ class _FakePageLoader:
         return None
 
 
-def _wrap_broker_publish(broker: JobEventBroker, sink: list[dict[str, Any]]) -> None:
-    original = broker.publish
-
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append(dict(event))
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
+def _wrap_broker_publish(broker: Any, sink: BrokerEventRecorder) -> None:
+    wrap_broker_publish(broker, sink, include_job_id=False)
 
 
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wait_for_terminal = wait_for_terminal
 
 
 def _assert_frame_is_a_valid_job(frame: dict[str, Any], *, expected_event: str) -> None:
@@ -173,7 +160,7 @@ def test_sse_frames_for_running_and_complete_validate_against_the_declared_model
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader()
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -198,7 +185,7 @@ def test_sse_frame_for_error_validates_against_the_declared_model(
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader(raise_on_run=RuntimeError("doctr exploded"))
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -220,7 +207,7 @@ def test_sse_frame_for_cancelled_validates_against_the_declared_model(tmp_path: 
     settings = _make_settings(tmp_path)
     app = build_app(settings)
     c = TestClient(app, raise_server_exceptions=True)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
     _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
 
     resp = c.post("/api/projects/test-proj/export", json={"scope": "all_validated"})

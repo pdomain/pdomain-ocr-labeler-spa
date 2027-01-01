@@ -33,6 +33,7 @@ from pdomain_ocr_labeler_spa.api.pages import (
 from pdomain_ocr_labeler_spa.bootstrap import build_app
 from pdomain_ocr_labeler_spa.core.models import EncodedDims
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.conftest import NoOpPageLoader
 
 # Path to the tiny-fixture project shipped under tests/e2e/fixtures —
 # 3 real 1x1 PNGs that PIL can open (size = (1, 1)).
@@ -72,6 +73,7 @@ def projects_root(tmp_path: Path) -> Path:
 def loaded_client(tmp_path: Path, projects_root: Path) -> Iterator[TestClient]:
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
+    app.state.job_runner.context["page_loader"] = NoOpPageLoader()
     with TestClient(app) as c:
         resp = c.post(
             "/api/projects/load",

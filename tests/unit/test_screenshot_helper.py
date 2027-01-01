@@ -32,11 +32,11 @@ class TestRequireHttpUrl:
 
     def test_accepts_http(self) -> None:
         # Should not raise for a plain loopback HTTP URL.
-        require_http_url("http://127.0.0.1:8080/healthz")
+        assert require_http_url("http://127.0.0.1:8080/healthz") is None
 
     def test_accepts_https(self) -> None:
         # Should not raise for HTTPS.
-        require_http_url("https://example.com/path")
+        assert require_http_url("https://example.com/path") is None
 
     def test_rejects_file_scheme(self) -> None:
         with pytest.raises(ValueError, match="file"):

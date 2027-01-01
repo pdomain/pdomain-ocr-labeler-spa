@@ -22,7 +22,35 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
+from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.settings import Settings
+
+
+class NoOpPageLoader:
+    """Fast test stand-in ``PageLoader`` that never imports PyTorch/DocTR.
+
+    Returns ``None`` on labeled/cached probes and an empty OCR outcome on
+    ``run_ocr`` so HTTP/API tests exercise page payload assembly, routing,
+    and prefetch without running neural-network inference on 1x1 PNGs.
+    """
+
+    def load_labeled(self, page_index: int) -> PageLoadOutcome | None:
+        del page_index
+        return None
+
+    def load_cached(self, page_index: int) -> PageLoadOutcome | None:
+        del page_index
+        return None
+
+    def run_ocr(
+        self,
+        page_index: int,
+        *,
+        edited_image_bytes: bytes | None = None,
+        page_kind: object | None = None,
+    ) -> PageLoadOutcome:
+        del edited_image_bytes, page_kind
+        return PageLoadOutcome(page_index=page_index, source=PageSource.OCR, payload=None)
 
 
 def _has_gpu_available() -> bool:

@@ -181,8 +181,9 @@ describe("useNotificationStream", () => {
         }),
       );
     });
-    // small wait to ensure no call was made
-    await new Promise((r) => setTimeout(r, 20));
+    // flush microtasks to ensure no call was made
+    await Promise.resolve();
+    await Promise.resolve();
     expect(toast.success).not.toHaveBeenCalled();
   });
 

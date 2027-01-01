@@ -33,10 +33,21 @@ async def test_snapshot_cannot_observe_commit_without_revision() -> None:
             written.set()
             assert release.wait(timeout=2)
 
+    snapshot_entered = threading.Event()
+
+    def run_snapshot():
+        snapshot_entered.set()
+        return service.snapshot()
+
     mutation = asyncio.create_task(asyncio.to_thread(mutate))
     assert await asyncio.to_thread(written.wait, 2)
-    snapshot = asyncio.create_task(asyncio.to_thread(service.snapshot))
-    await asyncio.sleep(0.01)
+    snapshot = asyncio.create_task(asyncio.to_thread(run_snapshot))
+    assert await asyncio.to_thread(snapshot_entered.wait, 2)
+    # Yield one event-loop turn; snapshot must remain blocked on the transaction lock.
+    loop = asyncio.get_running_loop()
+    turn: asyncio.Future[None] = loop.create_future()
+    loop.call_soon(turn.set_result, None)
+    await turn
     assert not snapshot.done()
     release.set()
     await mutation

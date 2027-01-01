@@ -41,6 +41,9 @@ def test_project_page_loads_with_tiny_fixture(live_server: LiveServer, page: Pag
     page.wait_for_selector('[data-testid="image-pane"]', timeout=10_000)
     # text-pane lives in the detail column; it may be collapsed/attached.
     page.wait_for_selector('[data-testid="text-pane"]', state="attached", timeout=10_000)
+    assert page.locator('[data-testid="project-page"]').is_visible()
+    assert page.locator('[data-testid="image-pane"]').is_visible()
+    assert page.locator('[data-testid="text-pane"]').count() == 1
 
 
 @pytest.mark.e2e
@@ -98,6 +101,7 @@ def test_open_ocr_config_dialog(live_server: LiveServer, page: Page) -> None:
         '[data-testid="ocr-config-modal"]',
         timeout=10_000,
     )
+    assert page.locator('[data-testid="ocr-config-modal"]').is_visible()
 
 
 @pytest.mark.e2e

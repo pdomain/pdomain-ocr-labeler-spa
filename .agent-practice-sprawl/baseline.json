@@ -8,6 +8,7 @@
     }
   },
   "graph_rule": 1,
+  "identity_origin": "d03d91012526016162c80a593a8cabc123c54638",
   "sections": {
     "arch-api-break": {},
     "arch-crossing": {},
@@ -1324,6 +1325,26 @@
       },
       "pdomain_ocr_labeler_spa::route": {
         "value": 2
+      }
+    },
+    "perf": {
+      "page-get-cache-work.cold.drift_hashes": {
+        "value": 5
+      },
+      "page-get-cache-work.cold.loader_calls": {
+        "value": 5
+      },
+      "page-get-cache-work.cold.ocr_calls": {
+        "value": 0
+      },
+      "page-get-cache-work.one_file_change.drift_hashes": {
+        "value": 1
+      },
+      "page-get-cache-work.warm.drift_hashes": {
+        "value": 0
+      },
+      "page-get-cache-work.warm.loader_calls": {
+        "value": 0
       }
     },
     "reimplementation": {

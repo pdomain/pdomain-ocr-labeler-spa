@@ -124,7 +124,8 @@ describe("useRegionReviewHotkeys + RegionDetail: one decision at a time, across 
     // The hotkeys hook is a separate useAcceptProposal instance — its own
     // isPending is false. Only the shared mutationKey can catch this.
     pressEnter();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
 
     expect(acceptCount).toBe(1);
     resolvePanelAccept();

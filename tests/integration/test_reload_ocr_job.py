@@ -32,7 +32,7 @@ have seen.
 
 from __future__ import annotations
 
-import time
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -41,7 +41,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs import JobEventBroker
 from pdomain_ocr_labeler_spa.core.jobs.handlers.reload_ocr import _get_page_loader
 from pdomain_ocr_labeler_spa.core.notifications import NotificationKind
 from pdomain_ocr_labeler_spa.core.ocr.predictor import PredictorCache
@@ -106,36 +105,21 @@ class _FakePageLoader:
         return None
 
 
-def _wrap_broker_publish(broker: JobEventBroker, sink: list[dict[str, Any]]) -> None:
-    """Patch ``broker.publish`` to append every event to ``sink``."""
-    original = broker.publish
+from tests.integration.conftest import BrokerEventRecorder, wait_for_terminal, wrap_broker_publish
 
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append({"job_id": job_id, **event})
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
-
-
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
-    """Spin until a terminal event lands in ``events``."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wrap_broker_publish = wrap_broker_publish
+_wait_for_terminal = wait_for_terminal
 
 
 @pytest.fixture
 def loaded_client_with_loader(
     tmp_path: Path, projects_root: Path
-) -> Iterator[tuple[TestClient, _FakePageLoader, list[dict[str, Any]]]]:
+) -> Iterator[tuple[TestClient, _FakePageLoader, BrokerEventRecorder]]:
     """Loaded project + fake page_loader + broker event recorder."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader()
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -256,7 +240,7 @@ def test_reload_ocr_failure_emits_error_and_ocr_failed_notification(
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader(raise_on_run=RuntimeError("doctr exploded"))
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -299,7 +283,7 @@ def test_reload_ocr_with_production_context_wiring(tmp_path: Path, projects_root
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _FakePageLoader()
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         runner = c.app.state.job_runner  # type: ignore[attr-defined]
@@ -334,10 +318,12 @@ def test_reload_ocr_with_production_context_wiring(tmp_path: Path, projects_root
 
 
 class _SlowPageLoader:
-    """Stand-in ``PageLoader`` whose ``run_ocr`` sleeps past a tiny timeout."""
+    """Stand-in ``PageLoader`` whose ``run_ocr`` blocks on an event until released."""
 
-    def __init__(self, *, sleep_s: float) -> None:
-        self._sleep_s = sleep_s
+    def __init__(self, *, max_wait_s: float = 5.0) -> None:
+        self._max_wait_s = max_wait_s
+        self.started = threading.Event()
+        self.release = threading.Event()
         self.calls: list[int] = []
 
     def run_ocr(
@@ -348,7 +334,8 @@ class _SlowPageLoader:
         page_kind: object | None = None,
     ) -> PageLoadOutcome:
         self.calls.append(page_index)
-        time.sleep(self._sleep_s)
+        self.started.set()
+        self.release.wait(timeout=self._max_wait_s)
         return PageLoadOutcome(
             page_index=page_index,
             source=PageSource.OCR,
@@ -371,37 +358,41 @@ def test_reload_ocr_times_out_and_marks_job_error(tmp_path: Path, projects_root:
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root, ocr_timeout_s=0.05)
     app = build_app(settings)
-    loader = _SlowPageLoader(sleep_s=5.0)
-    recorded: list[dict[str, Any]] = []
+    loader = _SlowPageLoader(max_wait_s=5.0)
+    recorded = BrokerEventRecorder()
 
-    with TestClient(app) as c:
-        c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
-        _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
-        resp = c.post(
-            "/api/projects/load",
-            json={"project_root": str(projects_root / "book1")},
-        )
-        assert resp.status_code == 200, resp.text
+    try:
+        with TestClient(app) as c:
+            c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
+            _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
+            resp = c.post(
+                "/api/projects/load",
+                json={"project_root": str(projects_root / "book1")},
+            )
+            assert resp.status_code == 200, resp.text
 
-        ocr_resp = c.post("/api/projects/book1/pages/0/reload-ocr", json={})
-        assert ocr_resp.status_code == 202
+            ocr_resp = c.post("/api/projects/book1/pages/0/reload-ocr", json={})
+            assert ocr_resp.status_code == 202
 
-        _wait_for_terminal(recorded, timeout=5.0)
+            _wait_for_terminal(recorded, timeout=5.0)
+            loader.release.set()
 
-        terminal = recorded[-1]
-        assert terminal.get("event") == "error", terminal
-        assert "timed out" in (terminal.get("error_message") or "").lower(), terminal
+            terminal = recorded[-1]
+            assert terminal.get("event") == "error", terminal
+            assert "timed out" in (terminal.get("error_message") or "").lower(), terminal
 
-        notif_queue = c.app.state.notification_queue  # type: ignore[attr-defined]
-        notifications = notif_queue.snapshot()
-        timeout_notifications = [
-            n
-            for n in notifications
-            if n.kind == NotificationKind.NEGATIVE and "timed out" in n.message.lower()
-        ]
-        assert timeout_notifications, (
-            f"expected an OCR-timeout notification; got {[(n.kind, n.message) for n in notifications]}"
-        )
+            notif_queue = c.app.state.notification_queue  # type: ignore[attr-defined]
+            notifications = notif_queue.snapshot()
+            timeout_notifications = [
+                n
+                for n in notifications
+                if n.kind == NotificationKind.NEGATIVE and "timed out" in n.message.lower()
+            ]
+            assert timeout_notifications, (
+                f"expected an OCR-timeout notification; got {[(n.kind, n.message) for n in notifications]}"
+            )
+    finally:
+        loader.release.set()
 
 
 def test_reload_ocr_recheck_saves_a_confirm_that_landed_during_ocr(
@@ -430,7 +421,7 @@ def test_reload_ocr_recheck_saves_a_confirm_that_landed_during_ocr(
 
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]

@@ -25,7 +25,7 @@ into the test process — same pattern as
 from __future__ import annotations
 
 import logging
-import time
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -34,11 +34,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs import JobEventBroker
 from pdomain_ocr_labeler_spa.core.notifications import NotificationKind
 from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.project_state import PageState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.integration.conftest import BrokerEventRecorder, wait_for_terminal, wrap_broker_publish
 
 
 def _make_settings(tmp_path: Path, **overrides: object) -> Settings:
@@ -97,15 +97,16 @@ class _StoreMissPageLoader:
 
 
 class _SlowStoreMissPageLoader:
-    """Like ``_StoreMissPageLoader``, but ``run_ocr`` sleeps first.
+    """Like ``_StoreMissPageLoader``, but ``run_ocr`` blocks on an event gate.
 
-    Gives a concurrent second fetch a wide, deterministic window in which
-    the first fetch's job is still queued or running — used to exercise the
-    duplicate-job race without needing real multi-threaded orchestration.
+    Gives a concurrent second fetch a deterministic window in which the
+    first fetch's job is still running without sleeping.
     """
 
-    def __init__(self, *, sleep_s: float) -> None:
-        self._sleep_s = sleep_s
+    def __init__(self, *, max_wait_s: float = 5.0) -> None:
+        self._max_wait_s = max_wait_s
+        self.started = threading.Event()
+        self.release = threading.Event()
         self.calls: list[int] = []
 
     def load_labeled(self, page_index: int) -> PageLoadOutcome | None:
@@ -122,7 +123,8 @@ class _SlowStoreMissPageLoader:
         page_kind: object | None = None,
     ) -> PageLoadOutcome:
         self.calls.append(page_index)
-        time.sleep(self._sleep_s)
+        self.started.set()
+        self.release.wait(timeout=self._max_wait_s)
         return PageLoadOutcome(
             page_index=page_index,
             source=PageSource.OCR,
@@ -130,36 +132,19 @@ class _SlowStoreMissPageLoader:
         )
 
 
-def _wrap_broker_publish(broker: JobEventBroker, sink: list[dict[str, Any]]) -> None:
-    """Patch ``broker.publish`` to append every event to ``sink``."""
-    original = broker.publish
-
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append({"job_id": job_id, **event})
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
-
-
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
-    """Spin until a terminal event lands in ``events``."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wrap_broker_publish = wrap_broker_publish
+_wait_for_terminal = wait_for_terminal
 
 
 @pytest.fixture
 def loaded_client_with_miss_loader(
     tmp_path: Path, projects_root: Path
-) -> Iterator[tuple[TestClient, _StoreMissPageLoader, list[dict[str, Any]]]]:
+) -> Iterator[tuple[TestClient, _StoreMissPageLoader, BrokerEventRecorder]]:
     """Loaded project + a page_loader whose lanes always miss + broker recorder."""
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _StoreMissPageLoader()
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
@@ -289,7 +274,7 @@ def test_failure_emits_error_event_distinguishable_from_a_no_text_page(
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _StoreMissPageLoader(raise_on_run=RuntimeError("doctr exploded"))
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -372,29 +357,34 @@ def test_concurrent_fetches_of_the_same_cold_page_submit_one_job(tmp_path: Path,
     """
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
-    loader = _SlowStoreMissPageLoader(sleep_s=0.3)
+    loader = _SlowStoreMissPageLoader(max_wait_s=5.0)
 
-    with TestClient(app) as c:
-        c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
-        resp = c.post("/api/projects/load", json={"project_root": str(projects_root / "book1")})
-        assert resp.status_code == 200, resp.text
+    try:
+        with TestClient(app) as c:
+            c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
+            resp = c.post("/api/projects/load", json={"project_root": str(projects_root / "book1")})
+            assert resp.status_code == 200, resp.text
 
-        first = c.get("/api/projects/book1/pages/0")
-        second = c.get("/api/projects/book1/pages/0")
+            first = c.get("/api/projects/book1/pages/0")
+            assert loader.started.wait(timeout=2.0), "first load_page job did not start run_ocr"
+            second = c.get("/api/projects/book1/pages/0")
+            loader.release.set()
 
-        assert first.status_code == 200, first.text
-        assert second.status_code == 200, second.text
-        first_job_id = first.json()["page_load_job_id"]
-        second_job_id = second.json()["page_load_job_id"]
-        assert first_job_id, "expected a job id on the first fetch"
-        assert second_job_id == first_job_id, (
-            f"expected the second fetch to reuse the in-flight job, got a different one: "
-            f"{first_job_id!r} vs {second_job_id!r}"
-        )
+            assert first.status_code == 200, first.text
+            assert second.status_code == 200, second.text
+            first_job_id = first.json()["page_load_job_id"]
+            second_job_id = second.json()["page_load_job_id"]
+            assert first_job_id, "expected a job id on the first fetch"
+            assert second_job_id == first_job_id, (
+                f"expected the second fetch to reuse the in-flight job, got a different one: "
+                f"{first_job_id!r} vs {second_job_id!r}"
+            )
 
-        runner = c.app.state.job_runner  # type: ignore[attr-defined]
-        assert len(runner.list_jobs()) == 1, "expected exactly one load_page job, not two"
-        assert loader.calls == [0], f"expected run_ocr to run once, ran for: {loader.calls}"
+            runner = c.app.state.job_runner  # type: ignore[attr-defined]
+            assert len(runner.list_jobs()) == 1, "expected exactly one load_page job, not two"
+            assert loader.calls == [0], f"expected run_ocr to run once, ran for: {loader.calls}"
+    finally:
+        loader.release.set()
 
 
 def test_a_fetch_after_the_job_fails_submits_a_new_job(tmp_path: Path, projects_root: Path) -> None:
@@ -404,7 +394,7 @@ def test_a_fetch_after_the_job_fails_submits_a_new_job(tmp_path: Path, projects_
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _StoreMissPageLoader(raise_on_run=RuntimeError("doctr exploded"))
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
@@ -447,7 +437,7 @@ def test_ocr_failure_message_does_not_leak_filesystem_path(
     settings = _make_settings(tmp_path, source_projects_root=projects_root)
     app = build_app(settings)
     loader = _StoreMissPageLoader(raise_on_run=RuntimeError(f"failed to read weights at {path_fragment}"))
-    recorded: list[dict[str, Any]] = []
+    recorded = BrokerEventRecorder()
 
     with TestClient(app) as c:
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]

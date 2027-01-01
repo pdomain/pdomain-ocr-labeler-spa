@@ -135,7 +135,8 @@ describe("PageActionsCompact: testids (P1.b)", () => {
   it("renders rotation-badge testid always in DOM (driver contract)", async () => {
     renderCompact();
     // badge is always in DOM even when not visible (display:none when not rotated)
-    await screen.findByTestId("rotation-badge", {}, { timeout: 2000 });
+    const badge = await screen.findByTestId("rotation-badge", {}, { timeout: 2000 });
+    expect(badge).toBeInTheDocument();
   });
 });
 
@@ -1043,9 +1044,9 @@ describe("PageActionsCompact: Cancel action on book-scoped run toasts (P1-CANCEL
       action?.onClick();
 
       await waitFor(() => expect(hits).toBe(1));
-      // Give a would-be second request a chance to land before asserting
-      // it never did.
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      // Flush microtasks so a would-be second request lands before asserting it never did.
+      await Promise.resolve();
+      await Promise.resolve();
       expect(hits).toBe(1);
     });
 

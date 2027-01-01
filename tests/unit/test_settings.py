@@ -118,7 +118,9 @@ def test_settings_ignores_extra_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # vars killing startup. Future milestones will add fields; existing
     # PDLABELER_* env that doesn't match anything must not raise.
     monkeypatch.setenv("PDLABELER_TOTALLY_UNKNOWN_KNOB", "yes")
-    Settings()  # must not raise
+    s = Settings()
+    assert not hasattr(s, "totally_unknown_knob")
+    assert s.port > 0
 
 
 def test_path_roots_default_under_user_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

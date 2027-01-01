@@ -158,8 +158,9 @@ describe("ProjectPage: Mod+Z / Mod+Shift+Z dispatch undo/redo (H-C)", () => {
     });
 
     fireEvent.keyDown(document, { key: "z", code: "KeyZ", ctrlKey: true, bubbles: true });
-    // Give the (would-be) mutation a tick to fire.
-    await new Promise((r) => setTimeout(r, 50));
+    // Flush microtasks so a would-be mutation would fire.
+    await Promise.resolve();
+    await Promise.resolve();
     expect(undoSpy).not.toHaveBeenCalled();
   });
 
@@ -206,7 +207,8 @@ describe("ProjectPage: Mod+Z / Mod+Shift+Z dispatch undo/redo (H-C)", () => {
     input.focus();
 
     fireEvent.keyDown(input, { key: "z", ctrlKey: true, bubbles: true });
-    await new Promise((r) => setTimeout(r, 50));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(undoSpy).not.toHaveBeenCalled();
   });
 });

@@ -192,11 +192,10 @@ describe("useRailHotkeys (Slice 10 / P1.f)", () => {
 
   it("cleans up listener on unmount", () => {
     const { unmount } = setup();
+    const before = railStore.getState().target;
     unmount();
-    // After unmount, keys should not update (no listener)
-    // We verify by checking the state doesn't change and no error thrown
+    // After unmount, keys must not change railStore target (listener removed).
     pressKey("1");
-    // target could change if listener wasn't removed, but we're just
-    // verifying no errors are thrown on unmount
+    expect(railStore.getState().target).toBe(before);
   });
 });

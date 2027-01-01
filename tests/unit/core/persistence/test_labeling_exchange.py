@@ -586,8 +586,10 @@ def test_replaced_recorded_run_does_not_attach_unreferenced_blobs() -> None:
 def test_region_stamp_continues_after_a_persistence_conflict(tmp_path: Path) -> None:
     store = LabelerPageStore(tmp_path)
     page_id = uuid4()
+    attempted: list[object] = []
 
-    def boom(_page_id: object) -> None:
+    def boom(pid: object) -> None:
+        attempted.append(pid)
         raise IntegrityError("conflict")
 
     store.get_page = boom
@@ -602,3 +604,4 @@ def test_region_stamp_continues_after_a_persistence_conflict(tmp_path: Path) -> 
         )
     finally:
         store.close()
+    assert attempted == [page_id]

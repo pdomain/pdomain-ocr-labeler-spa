@@ -29,7 +29,8 @@ it("re-reads colors when data-theme attribute changes", async () => {
   // Give MutationObserver callbacks a chance to fire (jsdom fires them
   // asynchronously via microtask queue).
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 0));
+    await Promise.resolve();
+    await Promise.resolve();
   });
 
   rerender();

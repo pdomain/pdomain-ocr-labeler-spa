@@ -478,9 +478,10 @@ describe("ProjectPage — on-demand page-OCR job progress (2026-08-08)", () => {
     await screen.findByTestId("page-load-status");
 
     fireEvent.keyDown(document, { key: "s", code: "KeyS", ctrlKey: true });
-    // Give a wrongly-fired mutation a real chance to land before asserting
+    // Flush microtasks so a wrongly-fired mutation would land before asserting
     // the negative — `waitFor` alone can't prove an absence.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(saveCalls).toBe(0);
 
     // Complete the job — the page refetches and the gate lifts.

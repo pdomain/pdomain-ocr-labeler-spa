@@ -155,7 +155,7 @@ def _drive_and_reload_maps(
         assert head is not None and head.blob_refs, "mutate did not write a content blob"
         blob = live_store.blobs.read(head.blob_refs[0])
         _page_dict, live_sidecars = parse_content_blob(blob)
-        assert LABELER_SIDECARS_KEY in _page_dict or not live_sidecars.is_empty() or True
+        assert LABELER_SIDECARS_KEY in _page_dict and not live_sidecars.is_empty()
 
     fresh_store = LabelerPageStore(project_dir=proj_dir)
     try:

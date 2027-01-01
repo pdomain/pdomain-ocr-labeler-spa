@@ -111,14 +111,17 @@ def _build_ocr_fn(runner: JobRunner, project_state: Any, settings: Any) -> Calla
             ocr_carrier = ctx.get("ocr_config_carrier")
             if ocr_carrier is not None:
                 detection_key, recognition_key, hf_revision = ocr_carrier.snapshot()
-                predictor = predictor_cache.get_or_create(
-                    detection_key=detection_key,
-                    recognition_key=recognition_key,
-                    hf_revision=hf_revision,
-                )
+                cached_predictor: Any = None
 
                 def _ocr_fn_from_predictor(image: np.ndarray) -> Any:
-                    return predictor(image)  # type: ignore[call-arg]
+                    nonlocal cached_predictor
+                    if cached_predictor is None:
+                        cached_predictor = predictor_cache.get_or_create(
+                            detection_key=detection_key,
+                            recognition_key=recognition_key,
+                            hf_revision=hf_revision,
+                        )
+                    return cached_predictor(image)  # type: ignore[call-arg]
 
                 return _ocr_fn_from_predictor
 

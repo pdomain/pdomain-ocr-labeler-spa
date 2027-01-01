@@ -346,38 +346,47 @@ describe("ProjectPage — onErasePixels wired to PageImageCanvas (P1-CANVAS-ERAS
     const firstRequestStarted = new Promise<void>((resolve) => {
       resolveFirst = resolve;
     });
+    let releaseFirstResponse: (() => void) | undefined;
+    const firstResponseGate = new Promise<void>((resolve) => {
+      releaseFirstResponse = resolve;
+    });
     server.use(
       http.post("/api/projects/:pid/pages/:idx/erase-pixels", async () => {
         postCount += 1;
         resolveFirst?.();
-        // Hold the response open so a second drag lands while this is pending.
-        await new Promise((r) => setTimeout(r, 50));
+        // Hold the response open deterministically until released after the second drag.
+        await firstResponseGate;
         return HttpResponse.json(pageFixtureWithWords());
       }),
     );
 
-    renderProjectPage();
-    await screen.findByTestId("project-page");
-    await waitFor(() => {
-      expect(capturedEncodedScale).toBe(0.5);
-    });
+    try {
+      renderProjectPage();
+      await screen.findByTestId("project-page");
+      await waitFor(() => {
+        expect(capturedEncodedScale).toBe(0.5);
+      });
 
-    act(() => {
-      viewportStore.setState({ mode: "erase" });
-    });
+      act(() => {
+        viewportStore.setState({ mode: "erase" });
+      });
 
-    act(() => {
-      capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
-    });
-    await firstRequestStarted;
+      act(() => {
+        capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
+      });
+      await firstRequestStarted;
 
-    // Second drag fires while the first request is still in flight.
-    act(() => {
-      capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
-    });
+      // Second drag fires while the first request is still in flight.
+      act(() => {
+        capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
+      });
 
-    await new Promise((r) => setTimeout(r, 80));
-    expect(postCount).toBe(1);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(postCount).toBe(1);
+    } finally {
+      releaseFirstResponse?.();
+    }
   });
 
   // Reviewer finding 1 (medium): the in-flight guard was one plain boolean
@@ -388,6 +397,10 @@ describe("ProjectPage — onErasePixels wired to PageImageCanvas (P1-CANVAS-ERAS
     let resolvePage0Started: (() => void) | undefined;
     const page0Started$ = new Promise<void>((resolve) => {
       resolvePage0Started = resolve;
+    });
+    let releasePage0Response: (() => void) | undefined;
+    const page0ResponseGate = new Promise<void>((resolve) => {
+      releasePage0Response = resolve;
     });
     let page1Body: unknown;
     let page1GetCount = 0;
@@ -402,9 +415,9 @@ describe("ProjectPage — onErasePixels wired to PageImageCanvas (P1-CANVAS-ERAS
       http.post("/api/projects/:pid/pages/0/erase-pixels", async () => {
         page0Started = true;
         resolvePage0Started?.();
-        // Held open well past this test's own assertions — simulates a
+        // Held open deterministically until the test finishes — simulates a
         // request still in flight when the user navigates to another page.
-        await new Promise((r) => setTimeout(r, 5_000));
+        await page0ResponseGate;
         return HttpResponse.json(pageFixtureWithWords());
       }),
       http.post("/api/projects/:pid/pages/1/erase-pixels", async ({ request }) => {
@@ -413,47 +426,51 @@ describe("ProjectPage — onErasePixels wired to PageImageCanvas (P1-CANVAS-ERAS
       }),
     );
 
-    renderProjectPage();
-    await screen.findByTestId("project-page");
-    await waitFor(() => {
-      expect(capturedEncodedScale).toBe(0.5);
-    });
-
-    // Start an erase on page 0 (index 0) and let it start, but not settle.
-    act(() => {
-      viewportStore.setState({ mode: "erase" });
-    });
-    act(() => {
-      capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
-    });
-    await page0Started$;
-    expect(page0Started).toBe(true);
-
-    // Navigate to page 2 (index 1) while page 0's erase is still pending.
-    const nextButton = await screen.findByTestId("nav-next-button");
-    await waitFor(() => expect(nextButton).not.toBeDisabled());
-    fireEvent.click(nextButton);
-    await waitFor(() => expect(screen.getByTestId("nav-page-input")).toHaveValue(2));
-    // Wait for page 1's own payload to have loaded (its GET settled) before
-    // dragging — otherwise the handler could read page 0's stale scale.
-    await waitFor(() => expect(page1GetCount).toBeGreaterThan(0));
-
-    // A drag on the NEW page must still post — it is a different target
-    // from the still-in-flight page-0 erase, so the guard must not block it.
-    act(() => {
-      viewportStore.setState({ mode: "erase" });
-    });
-    act(() => {
-      capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
-    });
-
-    await waitFor(() => {
-      expect(page1Body).toEqual({
-        bbox: { x: 40, y: 20, width: 80, height: 30 },
-        fill_value: 255,
-        shape: "rect",
+    try {
+      renderProjectPage();
+      await screen.findByTestId("project-page");
+      await waitFor(() => {
+        expect(capturedEncodedScale).toBe(0.5);
       });
-    });
+
+      // Start an erase on page 0 (index 0) and let it start, but not settle.
+      act(() => {
+        viewportStore.setState({ mode: "erase" });
+      });
+      act(() => {
+        capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
+      });
+      await page0Started$;
+      expect(page0Started).toBe(true);
+
+      // Navigate to page 2 (index 1) while page 0's erase is still pending.
+      const nextButton = await screen.findByTestId("nav-next-button");
+      await waitFor(() => expect(nextButton).not.toBeDisabled());
+      fireEvent.click(nextButton);
+      await waitFor(() => expect(screen.getByTestId("nav-page-input")).toHaveValue(2));
+      // Wait for page 1's own payload to have loaded (its GET settled) before
+      // dragging — otherwise the handler could read page 0's stale scale.
+      await waitFor(() => expect(page1GetCount).toBeGreaterThan(0));
+
+      // A drag on the NEW page must still post — it is a different target
+      // from the still-in-flight page-0 erase, so the guard must not block it.
+      act(() => {
+        viewportStore.setState({ mode: "erase" });
+      });
+      act(() => {
+        capturedOnErasePixels?.({ x: 20, y: 10, width: 40, height: 15 });
+      });
+
+      await waitFor(() => {
+        expect(page1Body).toEqual({
+          bbox: { x: 40, y: 20, width: 80, height: 30 },
+          fill_value: 255,
+          shape: "rect",
+        });
+      });
+    } finally {
+      releasePage0Response?.();
+    }
   });
 
   // Reviewer finding 2 (low): a request that never settled left the guard

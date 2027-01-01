@@ -5,7 +5,7 @@
 //              50 (Items View sub-toggle), 51 (Para layout tab).
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BlockDetail } from "./BlockDetail";
@@ -385,14 +385,13 @@ describe("BlockDetail R2 — block-scope Save applies layout to all paragraphs",
 
     await user.click(saveBtn);
 
-    // Wait for async mutations to fire.
-    await new Promise((r) => setTimeout(r, 50));
-
     // makePage() has two distinct paragraph_index values: 0 and 1.
     // Both paragraphs must be patched.
-    expect(patchedParagraphs).toContain(0);
-    expect(patchedParagraphs).toContain(1);
-    expect(patchedParagraphs).toHaveLength(2);
+    await waitFor(() => {
+      expect(patchedParagraphs).toContain(0);
+      expect(patchedParagraphs).toContain(1);
+      expect(patchedParagraphs).toHaveLength(2);
+    });
 
     fetchSpy.mockRestore();
   });
@@ -454,12 +453,13 @@ describe("BlockDetail CU-5.2 — para-scope save fires PATCH with correct body",
     expect(saveBtn).not.toBeDisabled();
 
     await user.click(saveBtn);
-    await new Promise((r) => setTimeout(r, 50));
 
     // makePage() has 2 paragraphs (index 0, 1); block-scope save PATCHes both.
     // Verify at least one PATCH was fired with layout_type=footnote in the body.
-    expect(capturedUrl).toContain("/paragraphs/");
-    expect(capturedBody).toMatchObject({ layout_type: "footnote" });
+    await waitFor(() => {
+      expect(capturedUrl).toContain("/paragraphs/");
+      expect(capturedBody).toMatchObject({ layout_type: "footnote" });
+    });
 
     fetchSpy.mockRestore();
   });
@@ -505,10 +505,9 @@ describe("BlockDetail CU-5.2 — para-scope save fires PATCH with correct body",
     // Select "heading" to create a pending change.
     await user.click(screen.getByTestId("block-detail-layout-chip-heading"));
     await user.click(screen.getByTestId("block-detail-layout-save"));
-    await new Promise((r) => setTimeout(r, 50));
 
     // Each PATCH call must carry layout_type=heading.
-    expect(patchCalls.length).toBeGreaterThanOrEqual(1);
+    await waitFor(() => expect(patchCalls.length).toBeGreaterThanOrEqual(1));
     for (const call of patchCalls) {
       expect(call.body).toMatchObject({ layout_type: "heading" });
     }

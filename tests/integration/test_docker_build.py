@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -87,20 +86,26 @@ def _run_container_and_check_healthz(image: str, port: int = 8080, timeout: int 
         assert result.returncode == 0, f"Failed to start container: {result.stderr}"
         container_id = result.stdout.strip()
 
-        # Wait for the container to be ready (with timeout)
-        start_time = time.time()
-        while time.time() - start_time < timeout:
-            health_result = subprocess.run(
-                ["curl", "-f", "-s", f"http://localhost:{port}/healthz"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if health_result.returncode == 0:
-                return True
-            time.sleep(0.5)
-
-        return False
+        # Let curl retry connection-refused/transient failures up to timeout without sleep loops.
+        health_result = subprocess.run(
+            [
+                "curl",
+                "-f",
+                "-s",
+                "--retry",
+                str(timeout),
+                "--retry-delay",
+                "1",
+                "--retry-max-time",
+                str(timeout),
+                "--retry-all-errors",
+                f"http://localhost:{port}/healthz",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 5,
+        )
+        return health_result.returncode == 0
     finally:
         # Clean up the container
         if container_id:
@@ -111,13 +116,25 @@ def _run_container_and_check_healthz(image: str, port: int = 8080, timeout: int 
             )
 
 
-def _check_spa_served(port: int = 8080) -> bool:
+def _check_spa_served(port: int = 8080, timeout: int = 30) -> bool:
     """Check if the SPA is served at / (should contain index.html content)."""
     result = subprocess.run(
-        ["curl", "-f", "-s", f"http://localhost:{port}/"],
+        [
+            "curl",
+            "-f",
+            "-s",
+            "--retry",
+            str(timeout),
+            "--retry-delay",
+            "1",
+            "--retry-max-time",
+            str(timeout),
+            "--retry-all-errors",
+            f"http://localhost:{port}/",
+        ],
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=timeout + 5,
     )
     if result.returncode != 0:
         return False
@@ -125,26 +142,31 @@ def _check_spa_served(port: int = 8080) -> bool:
     return "<html" in result.stdout.lower() or "<body" in result.stdout.lower()
 
 
+@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.skipif(not _have_just(), reason="`just` not on PATH")
 @pytest.mark.skipif(not _have_docker(), reason="docker not on PATH")
 @pytest.mark.skipif(not _have_pnpm(), reason="pnpm not on PATH (needed by just docker-build)")
 class TestDockerBuild:
     """Tests for `just docker-build` producing a running image."""
 
-    def test_make_docker_build_produces_running_image(self) -> None:
+    @pytest.fixture(scope="class")
+    def built_image(self) -> str:
+        """Build the Docker image once for the class instead of once per test."""
+        _run_just_docker_build()
+        return DOCKER_IMAGE
+
+    def test_make_docker_build_produces_running_image(self, built_image: str) -> None:
         """Verify `just docker-build` produces a running image."""
-        _run_just_docker_build()
-        assert _image_exists(DOCKER_IMAGE), f"Image {DOCKER_IMAGE} not found after build"
+        assert _image_exists(built_image), f"Image {built_image} not found after build"
 
-    def test_docker_run_serves_spa_at_root(self) -> None:
+    def test_docker_run_serves_spa_at_root(self, built_image: str) -> None:
         """Verify `docker run -p 8080:8080 pdomain-ocr-labeler-spa` serves SPA at `/`."""
-        _run_just_docker_build()
-
         # Start container and verify SPA is served
         container_id = None
         try:
             result = subprocess.run(
-                ["docker", "run", "-d", "-p", "8080:8080", DOCKER_IMAGE],
+                ["docker", "run", "-d", "-p", "8080:8080", built_image],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -152,15 +174,7 @@ class TestDockerBuild:
             assert result.returncode == 0, f"Failed to start container: {result.stderr}"
             container_id = result.stdout.strip()
 
-            # Poll until SPA is served (up to 30s; fixed sleep was too short in CI)
-            deadline = time.time() + 30
-            spa_served = False
-            while time.time() < deadline:
-                if _check_spa_served(8080):
-                    spa_served = True
-                    break
-                time.sleep(0.5)
-            assert spa_served, "SPA not served at / from container"
+            assert _check_spa_served(8080, timeout=30), "SPA not served at / from container"
         finally:
             if container_id:
                 subprocess.run(
@@ -169,17 +183,13 @@ class TestDockerBuild:
                     timeout=10,
                 )
 
-    def test_healthz_returns_200(self) -> None:
+    def test_healthz_returns_200(self, built_image: str) -> None:
         """Verify `/healthz` returns 200 from the container."""
-        _run_just_docker_build()
-
-        healthz_ok = _run_container_and_check_healthz(DOCKER_IMAGE, port=8080, timeout=30)
+        healthz_ok = _run_container_and_check_healthz(built_image, port=8080, timeout=30)
         assert healthz_ok, "Container /healthz endpoint not returning 200"
 
-    def test_runtime_image_excludes_build_tools_and_node_modules(self) -> None:
+    def test_runtime_image_excludes_build_tools_and_node_modules(self, built_image: str) -> None:
         """Verify image does not include build tools or node_modules in the runtime stage."""
-        _run_just_docker_build()
-
         # The runtime stage should not have layers from the spa stage
         # (spa stage is node:24, runtime stage is python:3.13-slim)
         # We can verify by checking that there's no `npm` or `node_modules` in the final image
@@ -187,7 +197,7 @@ class TestDockerBuild:
         # Verify by inspecting the image for the absence of certain files
         # Create a temporary container and check if node_modules exists
         result = subprocess.run(
-            ["docker", "run", "--rm", DOCKER_IMAGE, "ls", "-la", "/app/node_modules"],
+            ["docker", "run", "--rm", built_image, "ls", "-la", "/app/node_modules"],
             capture_output=True,
             text=True,
             timeout=10,

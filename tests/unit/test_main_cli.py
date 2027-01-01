@@ -817,12 +817,15 @@ def test_open_when_ready_swallows_webbrowser_exceptions(
 
     monkeypatch.setattr(main_mod._socket, "create_connection", lambda *_a, **_kw: _FakeSock())
 
-    def boom(*_a: Any, **_kw: Any) -> None:
+    attempted: list[str] = []
+
+    def boom(url: str, *_a: Any, **_kw: Any) -> None:
+        attempted.append(url)
         raise RuntimeError("no display")
 
     monkeypatch.setattr(main_mod.webbrowser, "open", boom)
 
-    # Must not raise.
+    # Must not raise, and must have attempted to open the target URL.
     _open_when_ready(
         "http://127.0.0.1:9999",
         "127.0.0.1",
@@ -830,6 +833,7 @@ def test_open_when_ready_swallows_webbrowser_exceptions(
         deadline_s=1.0,
         poll_s=0.0,
     )
+    assert attempted == ["http://127.0.0.1:9999"]
 
 
 # ── Verbose logging (--verbose / -v flag) ────────────────────────────────

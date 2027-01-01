@@ -12,9 +12,7 @@ The SPA's ``reload-ocr`` only read the on-disk source file. This test:
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
 
 import numpy as np
@@ -26,11 +24,11 @@ from pdomain_ops.pages import PageRecord
 from PIL import Image
 
 from pdomain_ocr_labeler_spa.bootstrap import build_app
-from pdomain_ocr_labeler_spa.core.jobs import JobEventBroker
 from pdomain_ocr_labeler_spa.core.page_state import PageLoadOutcome, PageSource
 from pdomain_ocr_labeler_spa.core.persistence.page_store import LabelerPageStore
 from pdomain_ocr_labeler_spa.core.project_state import PageState
 from pdomain_ocr_labeler_spa.settings import Settings
+from tests.integration.conftest import BrokerEventRecorder, wait_for_terminal, wrap_broker_publish
 
 
 def _bbox(x0: int, y0: int, x1: int, y1: int) -> dict[str, object]:
@@ -105,23 +103,8 @@ class _RecordingLoader:
         return None
 
 
-def _wrap_broker_publish(broker: JobEventBroker, sink: list[dict[str, Any]]) -> None:
-    original = broker.publish
-
-    async def recording_publish(job_id: str, event: dict[str, Any]) -> None:
-        sink.append({"job_id": job_id, **event})
-        await original(job_id, event)
-
-    broker.publish = recording_publish  # type: ignore[method-assign]
-
-
-def _wait_for_terminal(events: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if any(e.get("event") in ("complete", "error", "cancelled") for e in events):
-            return
-        time.sleep(0.01)
-    raise AssertionError(f"no terminal event after {timeout}s; events={events}")
+_wrap_broker_publish = wrap_broker_publish
+_wait_for_terminal = wait_for_terminal
 
 
 @pytest.mark.integration
@@ -137,7 +120,7 @@ def test_reload_ocr_use_edited_image_ocrs_erased_pixels(tmp_path: Path) -> None:
     app = build_app(settings)
 
     with TestClient(app) as c:
-        recorded: list[dict[str, Any]] = []
+        recorded = BrokerEventRecorder()
         _wrap_broker_publish(c.app.state.job_events, recorded)  # type: ignore[attr-defined]
         loader = _RecordingLoader()
         c.app.state.job_runner.context["page_loader"] = loader  # type: ignore[attr-defined]
